@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from PyQt6.QtCore import QAbstractTableModel, QEvent, QModelIndex, Qt, pyqtSignal
-from PyQt6.QtGui import QColor, QFont, QGuiApplication, QPainter
+from PyQt6.QtGui import QColor, QFont, QGuiApplication, QKeySequence, QPainter, QShortcut
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
@@ -14,7 +14,9 @@ from PyQt6.QtWidgets import (
     QLineEdit,
     QPlainTextEdit,
     QPushButton,
+    QSizePolicy,
     QSpinBox,
+    QStackedWidget,
     QStyle,
     QStyledItemDelegate,
     QTableView,
@@ -31,8 +33,10 @@ from .charts import (
     DATA_COLORS,
     CompositionBar,
     MiniBars,
-    MiniHistogram,
-    sequence_color,
+    PairedBars,
+    ScatterPlot,
+    ValueHistogram,
+    sequence_cell_colors,
 )
 from .help import VIEWER_HELP
 from .widgets import InfoButton
@@ -131,59 +135,77 @@ class ChartsStatsView(QWidget):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         layout = QVBoxLayout(self)
-        top = QHBoxLayout()
-        composition_box = QVBoxLayout()
-        composition_box.addWidget(QLabel("Composition"))
+        grid = QGridLayout()
         self.composition = CompositionBar()
-        composition_box.addWidget(self.composition)
-        length_box = QVBoxLayout()
-        length_box.addWidget(QLabel("Length distribution"))
-        self.lengths = MiniHistogram()
-        self.lengths.setMinimumHeight(170)
-        length_box.addWidget(self.lengths)
-        top.addLayout(composition_box, 1)
-        top.addLayout(length_box, 1)
-        layout.addLayout(top)
-        self.metric_chart = MiniBars()
-        self.metric_chart.setMinimumHeight(170)
-        layout.addWidget(self.metric_chart)
+        self.histogram_title = QLabel("Distribution")
+        self.histogram = ValueHistogram()
+        self.scatter_title = QLabel("Length vs quality")
+        self.scatter = ScatterPlot()
+        self.comparison_title = QLabel("Comparison")
+        self.paired = PairedBars()
+        self.bars = MiniBars()
+        self.comparison_stack = QStackedWidget()
+        self.comparison_stack.addWidget(self.paired)
+        self.comparison_stack.addWidget(self.bars)
+        for chart in (self.composition, self.histogram, self.scatter, self.comparison_stack):
+            chart.setMinimumHeight(160)
+            chart.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        grid.addLayout(self._chart_box("Composition", self.composition), 0, 0)
+        grid.addLayout(self._chart_box(self.histogram_title, self.histogram), 0, 1)
+        grid.addLayout(self._chart_box(self.scatter_title, self.scatter), 1, 0)
+        grid.addLayout(self._chart_box(self.comparison_title, self.comparison_stack), 1, 1)
+        layout.addLayout(grid, 1)
         self.table = QTableWidget()
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setAlternatingRowColors(True)
         self.table.verticalHeader().setVisible(False)
         self.table.horizontalHeader().setStretchLastSection(True)
         layout.addWidget(self.table, 1)
 
+    @staticmethod
+    def _chart_box(title, chart) -> QVBoxLayout:
+        box = QVBoxLayout()
+        if isinstance(title, QLabel):
+            box.addWidget(title)
+        else:
+            box.addWidget(QLabel(title))
+        box.addWidget(chart, 1)
+        return box
+
     def clear(self) -> None:
-        self.composition.set_composition({})
-        self.lengths.set_values([])
-        self.metric_chart.set_data([])
+        self.composition.set_composition({}, "dna")
+        self.histogram_title.setText("Distribution")
+        self.histogram.set_values([])
+        self.scatter_title.setText("Length vs quality")
+        self.scatter.set_points([])
+        self.comparison_title.setText("Comparison")
+        self.paired.set_data([])
+        self.bars.set_data([])
         self.table.setRowCount(0)
         self.table.setColumnCount(0)
 
     def set_result(self, result: RunResult) -> None:
-        self.composition.set_composition(result.summary.composition)
-        self.lengths.set_values([sequence.length for sequence in result.sequences])
+        self.composition.set_composition(result.summary.composition, result.molecule)
         if result.is_alignment and result.alignment_report and result.alignment_report.groups:
             groups = result.alignment_report.groups
-            self.metric_chart.set_data(
+            sequences = [sequence for group in groups for sequence in group.sequences]
+            self.histogram_title.setText("Identity distribution")
+            self.histogram.set_values(
+                [sequence.identity for sequence in sequences], minimum=0.0, maximum=1.0
+            )
+            self.scatter_title.setText("Length vs identity")
+            self.scatter.set_points(
+                [(sequence.length, sequence.identity) for sequence in sequences]
+            )
+            self.comparison_title.setText("Identity: target (grey) vs observed (blue)")
+            self.paired.set_data(
                 [
-                    (
-                        group.group_id,
-                        group.identity_observed,
-                        DATA_COLORS["observed"],
-                    )
-                    for group in groups[:8]
-                ]
-                + [
-                    (
-                        f"{group.group_id} gaps",
-                        group.gap_rate_observed,
-                        DATA_COLORS["gap"],
-                    )
-                    for group in groups[:8]
+                    (group.group_id, group.identity_target, group.identity_observed)
+                    for group in groups
                 ]
             )
+            self.comparison_stack.setCurrentWidget(self.paired)
             headers = [
                 "Group",
                 "Locus",
@@ -214,12 +236,47 @@ class ChartsStatsView(QWidget):
                     self.table.setItem(row, column, QTableWidgetItem(value))
         else:
             batches = result.random_report.batches if result.random_report else []
-            self.metric_chart.set_data(
-                [
-                    (batch.base_id, batch.ave_len, DATA_COLORS["observed"])
-                    for batch in batches
-                ]
-            )
+            gc_values = [
+                sequence.gc for sequence in result.sequences if sequence.gc is not None
+            ]
+            if gc_values:
+                self.histogram_title.setText("GC distribution")
+                self.histogram.set_values(gc_values, minimum=0.0, maximum=1.0)
+                self.scatter_title.setText("Length vs GC")
+                self.scatter.set_points(
+                    [
+                        (sequence.length, sequence.gc)
+                        for sequence in result.sequences
+                        if sequence.gc is not None
+                    ]
+                )
+                self.comparison_title.setText("GC by batch")
+                self.bars.set_data(
+                    [
+                        (batch.base_id, batch.gc or 0.0, DATA_COLORS["observed"])
+                        for batch in batches
+                    ]
+                )
+            else:
+                self.histogram_title.setText("Length distribution")
+                self.histogram.set_values(
+                    [sequence.length for sequence in result.sequences]
+                )
+                self.scatter_title.setText("Length by sequence")
+                self.scatter.set_points(
+                    [
+                        (float(index), float(sequence.length))
+                        for index, sequence in enumerate(result.sequences)
+                    ]
+                )
+                self.comparison_title.setText("Mean length by batch")
+                self.bars.set_data(
+                    [
+                        (batch.base_id, batch.ave_len, DATA_COLORS["observed"])
+                        for batch in batches
+                    ]
+                )
+            self.comparison_stack.setCurrentWidget(self.bars)
             headers = ["Batch", "N", "Mean length", "SD", "GC", "Ambiguous"]
             self.table.setColumnCount(len(headers))
             self.table.setHorizontalHeaderLabels(headers)
@@ -359,6 +416,7 @@ class AlignmentModel(QAbstractTableModel):
         self._rows: list[tuple[str, str, str]] = []
         self._reference = ""
         self._reference_index: int | None = None
+        self.molecule = "dna"
 
     def set_rows(self, rows: list[tuple[str, str, str]]) -> None:
         self.beginResetModel()
@@ -425,29 +483,29 @@ class AlignmentDelegate(QStyledItemDelegate):
         reference = model.reference_symbol(index.column()) if hasattr(model, "reference_symbol") else ""
         is_reference = model.is_reference(index.row()) if hasattr(model, "is_reference") else False
         compact = option.rect.width() < 10
+        molecule = getattr(model, "molecule", "dna")
+        mismatch = bool(symbol and reference and not is_reference and symbol != reference)
         painter.save()
         if option.state & QStyle.StateFlag.State_Selected:
             painter.fillRect(option.rect, option.palette.highlight())
             text_color = option.palette.highlightedText().color()
+        elif symbol == "-":
+            painter.fillRect(option.rect, option.palette.alternateBase())
+            text_color = option.palette.placeholderText().color()
+        elif symbol:
+            background, text_color = sequence_cell_colors(
+                symbol, molecule, option.palette, compact=compact
+            )
+            if mismatch and compact:
+                background = QColor("#D32F2F")
+                text_color = QColor("#FFFFFF")
+            painter.fillRect(option.rect, background)
         else:
             text_color = option.palette.text().color()
-            if symbol == "-":
-                color = QColor("#8E8E93")
-                color.setAlpha(180 if compact else 70)
-                painter.fillRect(option.rect, color)
-                text_color = option.palette.placeholderText().color()
-            elif symbol and reference and not is_reference and symbol != reference:
-                highlight = QColor("#D32F2F")
-                highlight.setAlpha(190 if compact else 55)
-                painter.fillRect(option.rect, highlight)
-            elif symbol:
-                color = sequence_color(symbol)
-                color.setAlpha(230 if compact else 38)
-                painter.fillRect(option.rect, color)
         if not compact:
             painter.setPen(text_color)
             painter.drawText(option.rect, Qt.AlignmentFlag.AlignCenter, symbol)
-            if symbol and reference and not is_reference and symbol != reference and symbol != "-":
+            if mismatch:
                 painter.setPen(QColor("#D32F2F"))
                 painter.drawLine(
                     option.rect.left() + 2,
@@ -573,7 +631,7 @@ class AlignmentView(QWidget):
         controls_top.addWidget(InfoButton("Alignment group", VIEWER_HELP["group"], self))
         controls_top.addWidget(QLabel("Zoom"))
         self.zoom_out_button = QPushButton("−")
-        self.zoom_out_button.setFixedWidth(28)
+        self.zoom_out_button.setFixedSize(32, 28)
         self.zoom_out_button.setToolTip("Zoom out (Ctrl+mouse wheel also works).")
         self.zoom_out_button.clicked.connect(self._zoom_out)
         controls_top.addWidget(self.zoom_out_button)
@@ -584,7 +642,7 @@ class AlignmentView(QWidget):
         self.zoom.valueChanged.connect(self._set_column_width)
         controls_top.addWidget(self.zoom)
         self.zoom_in_button = QPushButton("+")
-        self.zoom_in_button.setFixedWidth(28)
+        self.zoom_in_button.setFixedSize(32, 28)
         self.zoom_in_button.setToolTip("Zoom in (Ctrl+mouse wheel also works).")
         self.zoom_in_button.clicked.connect(self._zoom_in)
         controls_top.addWidget(self.zoom_in_button)
@@ -606,16 +664,18 @@ class AlignmentView(QWidget):
         controls_bottom = QHBoxLayout()
         self.find_edit = QLineEdit()
         self.find_edit.setPlaceholderText("Find motif")
-        self.find_edit.setFixedWidth(160)
+        self.find_edit.setMinimumWidth(260)
+        self.find_edit.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+        )
         self.find_edit.setToolTip(VIEWER_HELP["find"])
         self.find_edit.returnPressed.connect(self._find_motif)
-        controls_bottom.addWidget(self.find_edit)
+        controls_bottom.addWidget(self.find_edit, 1)
         self.find_button = QPushButton("Find")
         self.find_button.setToolTip(VIEWER_HELP["find"])
         self.find_button.clicked.connect(self._find_motif)
         controls_bottom.addWidget(self.find_button)
         controls_bottom.addWidget(InfoButton("Find motif", VIEWER_HELP["find"], self))
-        controls_bottom.addStretch(1)
         self.copy_button = QPushButton("Copy aligned FASTA")
         self.copy_button.setToolTip(VIEWER_HELP["copy"])
         self.copy_button.clicked.connect(self._copy_fasta)
@@ -655,6 +715,12 @@ class AlignmentView(QWidget):
         self.table.viewport().installEventFilter(self)
         self.conservation.installEventFilter(self)
         self._result: RunResult | None = None
+        self._shortcut_out = QShortcut(QKeySequence("Ctrl+-"), self)
+        self._shortcut_out.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self._shortcut_out.activated.connect(self._zoom_out)
+        self._shortcut_in = QShortcut(QKeySequence("Ctrl+="), self)
+        self._shortcut_in.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self._shortcut_in.activated.connect(self._zoom_in)
         self.clear()
 
     def clear(self) -> None:
@@ -670,6 +736,7 @@ class AlignmentView(QWidget):
 
     def set_result(self, result: RunResult) -> None:
         self._result = result
+        self.model.molecule = result.molecule
         self.group_combo.blockSignals(True)
         self.group_combo.clear()
         keys = sorted(result.aligned_files)
@@ -714,10 +781,10 @@ class AlignmentView(QWidget):
         self._update_conservation_viewport()
 
     def _zoom_out(self) -> None:
-        self.zoom.setValue(max(self.zoom.minimum(), self.zoom.value() - 2))
+        self.zoom.setValue(max(self.zoom.minimum(), self.zoom.value() - 4))
 
     def _zoom_in(self) -> None:
-        self.zoom.setValue(min(self.zoom.maximum(), self.zoom.value() + 2))
+        self.zoom.setValue(min(self.zoom.maximum(), self.zoom.value() + 4))
 
     def _fit_to_width(self) -> None:
         columns = self.model.columnCount()
@@ -791,10 +858,10 @@ class ResultsPanel(QTabWidget):
         self.sequences = SequencesView()
         self.alignments = AlignmentView()
         self.addTab(self.overview, "Overview")
-        self.addTab(self.charts, "Charts")
+        self.addTab(self.charts, "Analysis")
         self.addTab(self.sequences, "Sequences")
         self.addTab(self.alignments, "Alignments")
-        self.setTabToolTip(1, "Detailed charts and statistics")
+        self.setTabToolTip(1, "Distributions, comparisons and per-sequence diagnostics")
         self.setTabToolTip(2, "Generated sequences")
         self.setTabToolTip(3, "Gapped alignment viewer")
         self.tabBar().setUsesScrollButtons(False)

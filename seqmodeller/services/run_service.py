@@ -114,6 +114,7 @@ class RunService:
         return RunResult(
             seed=outcome.seed or 0,
             mode=state.mode,
+            molecule=state.settings.molecule,
             sampled=sampled,
             workspace=run_dir,
             fasta_path=fasta_path,
@@ -166,6 +167,7 @@ class RunService:
         return RunResult(
             seed=outcome.seed or 0,
             mode=state.mode,
+            molecule=state.settings.molecule,
             sampled=sampled,
             workspace=run_dir,
             queries_path=outcome.queries_path,

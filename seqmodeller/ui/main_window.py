@@ -8,7 +8,7 @@ import threading
 from pathlib import Path
 
 from PyQt6.QtCore import QObject, Qt, QThread, QTimer, QUrl, pyqtSignal
-from PyQt6.QtGui import QAction, QDesktopServices, QFont, QIcon, QIntValidator, QKeySequence
+from PyQt6.QtGui import QAction, QDesktopServices, QIcon, QIntValidator, QKeySequence
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -33,7 +33,6 @@ from PyQt6.QtWidgets import (
     QSplitter,
     QStackedWidget,
     QToolBar,
-    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -64,10 +63,11 @@ from .help import GLOBAL_HELP
 from .results import ResultsPanel
 from .widgets import (
     InfoButton,
+    StatusChip,
     add_help_fields_row,
     add_help_row,
     block_signals,
-    make_muted,
+    style_primary_button,
     with_info,
 )
 
@@ -276,37 +276,39 @@ class MainWindow(QMainWindow):
         self.last_seed_label.setObjectName("Muted")
         self.statusBar().addPermanentWidget(self.last_seed_label)
 
-        self.molecule_badge = QLabel("DNA")
-        badge_font = self.molecule_badge.font()
-        badge_font.setWeight(QFont.Weight.DemiBold)
-        self.molecule_badge.setFont(badge_font)
+        toolbar.addSeparator()
+        self.molecule_badge = StatusChip("DNA")
         self.molecule_badge.setToolTip("Active molecule")
-        self.molecule_badge.setStyleSheet("QLabel { padding: 0 6px; }")
+        self.molecule_badge.setMinimumWidth(62)
         toolbar.addWidget(self.molecule_badge)
-        toolbar.addSeparator()
-        self.mode_badge = QLabel("Random")
-        self.mode_badge.setObjectName("Muted")
+        self.mode_badge = StatusChip("Random")
         self.mode_badge.setToolTip("Experiment type")
-        self.mode_badge.setStyleSheet("QLabel { padding: 0 6px; }")
+        self.mode_badge.setMinimumWidth(86)
         toolbar.addWidget(self.mode_badge)
-        toolbar.addSeparator()
-        self.state_label = QLabel("Ready")
-        self.state_label.setMinimumWidth(150)
+        self.state_label = StatusChip("Ready")
+        self.state_label.setMinimumWidth(130)
         toolbar.addWidget(self.state_label)
         spacer = QWidget()
         spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         toolbar.addWidget(spacer)
-        toolbar.addAction(self.action_validate)
-        toolbar.addAction(self.action_cancel)
-        self.generate_button = QToolButton()
-        self.generate_button.setDefaultAction(self.action_generate)
-        self.generate_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
-        font = self.generate_button.font()
-        font.setWeight(QFont.Weight.DemiBold)
-        self.generate_button.setFont(font)
-        self.generate_button.setMinimumWidth(110)
+        self.validate_button = QPushButton("Validate")
+        self.validate_button.setToolTip("Check the configuration with the GUI and fastamodeller validators.")
+        self.validate_button.clicked.connect(self.action_validate.trigger)
+        toolbar.addWidget(self.validate_button)
+        self.cancel_button = QPushButton("Cancel")
+        self.cancel_button.setToolTip("Cancel the running generation.")
+        self.cancel_button.clicked.connect(self.action_cancel.trigger)
+        self.cancel_button.setVisible(False)
+        toolbar.addWidget(self.cancel_button)
+        self.generate_button = QPushButton("Generate")
+        self.generate_button.setToolTip("Run the full generation with the current parameters.")
+        self.generate_button.clicked.connect(self.action_generate.trigger)
+        style_primary_button(self.generate_button)
         toolbar.addWidget(self.generate_button)
-        toolbar.addAction(self.action_export)
+        self.export_button = QPushButton("Export…")
+        self.export_button.setToolTip("Export a completed full run.")
+        self.export_button.clicked.connect(self.action_export.trigger)
+        toolbar.addWidget(self.export_button)
 
         self.progress = QProgressBar()
         self.progress.setRange(0, 0)
@@ -397,11 +399,6 @@ class MainWindow(QMainWindow):
                 GLOBAL_HELP["experiment_type"],
             )
         )
-        self.mode_label = QLabel()
-        self.mode_label.setObjectName("Muted")
-        self.mode_label.setWordWrap(True)
-        make_muted(self.mode_label)
-        layout.addWidget(self.mode_label)
         layout.addWidget(QLabel("Structure"))
         self.sidebar = QListWidget()
         self.sidebar.currentItemChanged.connect(self._sidebar_changed)
@@ -550,13 +547,6 @@ class MainWindow(QMainWindow):
         self.molecule_badge.setText(self.state.settings.molecule_info.label.upper())
         self.mode_badge.setText(
             "Alignment" if self.state.is_alignment else "Random"
-        )
-        self.mode_label.setText(
-            "Synthetic alignments: generate query sequences against a reference "
-            "genome/proteome."
-            if self.state.is_alignment
-            else "Random sequences: generate batches from a composition with "
-            "optional repeats and inserts."
         )
         self.stale_banner.setText("")
         self.results.set_alignment_mode(self.state.is_alignment)
@@ -755,12 +745,18 @@ class MainWindow(QMainWindow):
         self.action_generate.setEnabled(not self._running)
         self.action_validate.setEnabled(not self._running)
         self.action_cancel.setEnabled(self._running)
-        self.action_export.setEnabled(
+        self.generate_button.setEnabled(not self._running)
+        self.validate_button.setEnabled(not self._running)
+        self.cancel_button.setVisible(self._running)
+        self.cancel_button.setEnabled(self._running)
+        export_enabled = (
             self.result is not None
             and not self.result.sampled
             and not self._running
             and not self._stale
         )
+        self.action_export.setEnabled(export_enabled)
+        self.export_button.setEnabled(export_enabled)
         self.pin_button.setEnabled(self.result is not None)
         if self._running:
             self.progress.setVisible(True)

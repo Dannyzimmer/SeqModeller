@@ -34,6 +34,8 @@ def index_fasta(path: str | Path, molecule_key: str = "dna") -> tuple[list[Seque
 
     current: SequenceInfo | None = None
     current_length = 0
+    current_gc = 0
+    current_gc_denominator = 0
     offset = 0
 
     with path.open("rb") as handle:
@@ -46,6 +48,11 @@ def index_fasta(path: str | Path, molecule_key: str = "dna") -> tuple[list[Seque
             if line.startswith(">"):
                 if current is not None:
                     current.length = current_length
+                    current.gc = (
+                        current_gc / current_gc_denominator
+                        if molecule.nucleic and current_gc_denominator
+                        else None
+                    )
                     sequences.append(current)
                     lengths.append(current_length)
                 identifier, description, metadata = parse_header(line)
@@ -59,6 +66,8 @@ def index_fasta(path: str | Path, molecule_key: str = "dna") -> tuple[list[Seque
                     header_offset=offset,
                 )
                 current_length = 0
+                current_gc = 0
+                current_gc_denominator = 0
             else:
                 sequence = "".join(line.split())
                 current_length += len(sequence)
@@ -67,14 +76,21 @@ def index_fasta(path: str | Path, molecule_key: str = "dna") -> tuple[list[Seque
                     composition[symbol] = composition.get(symbol, 0) + 1
                     if symbol in molecule.gc_symbols:
                         gc += 1
+                        current_gc += 1
                     if symbol in molecule.gc_denominator:
                         gc_denominator += 1
+                        current_gc_denominator += 1
                     if symbol in molecule.ambiguous:
                         ambiguous += 1
             offset += line_bytes
 
     if current is not None:
         current.length = current_length
+        current.gc = (
+            current_gc / current_gc_denominator
+            if molecule.nucleic and current_gc_denominator
+            else None
+        )
         sequences.append(current)
         lengths.append(current_length)
 

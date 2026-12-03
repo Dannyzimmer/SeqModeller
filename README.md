@@ -16,7 +16,7 @@ synthetic DNA, RNA and protein sequences. It is a PyQt6 frontend for the
   genome/proteome, with groups, loci, identity, gaps and variable positions.
 - Inspect results immediately: the app generates into an internal cache, not
   into a user-selected output folder.
-- Explore compact, always-visible charts and a detailed **Charts** view with statistics.
+- Explore compact, always-visible charts and a detailed **Analysis** view with distributions, target/observed comparisons and per-sequence diagnostics.
 - Inspect real gapped alignments, including the reference row, mismatches and
   gaps, in the **Alignments** tab.
 - Export only when the experiment is ready: FASTA, report, aligned FASTA per
@@ -68,18 +68,19 @@ seqmodeller
 3. The app runs a **sampled live preview** automatically. The preview is marked
    with a `Preview` badge and is not exportable.
 4. Press **Generate** (`Ctrl/Cmd+Enter`) for a full run.
-5. Explore **Overview**, **Charts**, **Sequences** and, for alignments,
+5. Explore **Overview**, **Analysis**, **Sequences** and, for alignments,
    **Alignments**.
 6. Edit again. Results are marked **out of date** until the next generation.
 7. Press **Export…** to write the final artifacts.
 
 Changing the molecule resets every composition to a uniform distribution over
 the new alphabet, so RNA and protein experiments start with the correct symbols.
-Every generation parameter has an English tooltip and an information button
-that explains exactly how it affects the result. Related values such as minimum
-and maximum lengths or locus bounds share a row to keep the form compact. The seed can stay random or be
-fixed. After a run, the resolved seed is shown in the toolbar and status bar and
-can be pinned for reproducible follow-up runs.
+Every generation parameter has an English tooltip and an information button.
+Hovering an information button for half a second shows a wrapped hint with a
+title and the full description, without opening a dialog. Related values such as
+minimum and maximum lengths or locus bounds share a row to keep the form compact.
+The seed can stay random or be fixed. After a run, the resolved seed is shown in
+the toolbar and status bar and can be pinned for reproducible follow-up runs.
 
 ## Random sequence configuration
 
@@ -190,6 +191,30 @@ it in a real alignment viewer:
   file; it is hidden while generating a reference.
 - The **Alignments** tab is shown only for synthetic-alignment experiments; in
   random mode it is hidden instead of appearing disabled.
+
+### Colors and zoom
+
+- DNA/RNA bases and all amino acids have their own colors. Protein alignments
+  never fall back to grey for A/C/G/T or the other residues.
+- Colors adapt to light and dark appearance; selected cells and mismatches remain
+  distinguishable without relying on color alone.
+- Zoom buttons, `Fit`, `Ctrl` + mouse wheel and `Ctrl+-`/`Ctrl+=` change the
+  column width. The smallest zoom shows solid color blocks without letters.
+
+## Analysis
+
+The **Analysis** tab adds diagnostics that are not visible in the live insight
+strip:
+
+- Random experiments: GC distribution, length vs GC, per-batch GC and a
+  batch-level statistics table.
+- Alignment experiments: identity distribution, length vs identity, target vs
+  observed identity per group and a group-level statistics table.
+- Protein experiments: the same length and batch diagnostics, with every
+  amino acid using its own color.
+
+Charts are aggregate views; the per-sequence table and the **Sequences** tab
+remain available for inspection.
 
 ## Export
 

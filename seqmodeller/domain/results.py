@@ -83,6 +83,7 @@ class SequenceInfo:
     length: int
     group: str = ""
     locus: str = ""
+    gc: float | None = None
     offset: int = 0
     header_offset: int = 0
 
@@ -102,6 +103,7 @@ class SummaryStats:
 class RunResult:
     seed: int
     mode: str
+    molecule: str
     sampled: bool
     workspace: Path
     queries_path: Path | None = None
