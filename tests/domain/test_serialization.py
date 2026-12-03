@@ -105,3 +105,57 @@ def test_output_path_collisions_are_reported():
     issues = validate_output_paths("/tmp/a.fasta", "/tmp/a.fasta", "")
     assert has_errors(issues)
     assert "same file" in issues[0].message
+
+
+def test_alignment_config_roundtrip():
+    from seqmodeller.domain.models import MODE_ALIGNMENT
+    from seqmodeller.domain.serialization import (
+        alignment_config_to_state,
+        state_to_alignment_config,
+    )
+
+    state = AppState(mode=MODE_ALIGNMENT)
+    batch = state.new_batch("chr1")
+    batch.generate = 1
+    batch.min_len = 1000
+    batch.max_len = 1000
+    state.reference.batches["chr1"] = batch
+    group = state.new_group("G1")
+    group.count = 2
+    group.region_min = 100
+    group.region_max = 120
+    group.identity = 0.9
+    group.gap_rate = 0.02
+    group.gap_min = 1
+    group.gap_max = 4
+    group.gap_mean = 2.0
+    group.variable_positions = 0.05
+    state.add_group(group)
+
+    config = state_to_alignment_config(state)
+    assert config["genome"]["source"] == "generate"
+    assert config["groups"][0]["region_len"] == {"min": 100, "max": 120}
+    restored, issues = alignment_config_to_state(config)
+    assert not issues
+    assert restored.mode == MODE_ALIGNMENT
+    assert restored.groups[0].identity == 0.9
+    assert restored.reference.batches["chr1"].min_len == 1000
+
+
+def test_alignment_validation_rejects_incompatible_variation():
+    from seqmodeller.domain.models import MODE_ALIGNMENT
+    from seqmodeller.domain.validation import validate_experiment
+
+    state = AppState(mode=MODE_ALIGNMENT)
+    batch = state.new_batch("chr1")
+    batch.min_len = 1000
+    batch.max_len = 1000
+    state.reference.batches["chr1"] = batch
+    group = state.new_group("G1")
+    group.count = 2
+    group.identity = 0.99
+    group.variable_positions = 0.9
+    state.add_group(group)
+    issues = validate_experiment(state)
+    assert has_errors(issues)
+    assert any("incompatible" in issue.message for issue in issues)

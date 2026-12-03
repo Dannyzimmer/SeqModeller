@@ -1,0 +1,685 @@
+"""Result exploration views: summary, charts, sequences and alignments."""
+
+from __future__ import annotations
+
+from PyQt6.QtCore import QAbstractTableModel, QModelIndex, Qt, pyqtSignal
+from PyQt6.QtGui import QColor, QFont, QGuiApplication, QPainter
+from PyQt6.QtWidgets import (
+    QAbstractItemView,
+    QComboBox,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPlainTextEdit,
+    QPushButton,
+    QSpinBox,
+    QStyle,
+    QStyledItemDelegate,
+    QTableView,
+    QTableWidget,
+    QTableWidgetItem,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ..domain.results import AlignmentSequenceStats, RunResult
+from ..services.analytics import load_aligned_fasta, read_sequence
+from .charts import (
+    DATA_COLORS,
+    CompositionBar,
+    MiniBars,
+    MiniHistogram,
+    sequence_color,
+)
+
+_INVALID_INDEX = QModelIndex()
+
+
+class StatCard(QFrame):
+    def __init__(self, title: str, parent=None) -> None:
+        super().__init__(parent)
+        self.setFrameShape(QFrame.Shape.StyledPanel)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 10, 12, 10)
+        layout.setSpacing(2)
+        self.title = QLabel(title)
+        self.title.setObjectName("Muted")
+        self.value = QLabel("—")
+        font = self.value.font()
+        font.setPointSizeF(font.pointSizeF() + 7)
+        font.setWeight(QFont.Weight.DemiBold)
+        self.value.setFont(font)
+        layout.addWidget(self.title)
+        layout.addWidget(self.value)
+
+    def set_value(self, value: str) -> None:
+        self.value.setText(value)
+
+
+class OverviewView(QWidget):
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        layout = QVBoxLayout(self)
+        self.seed_card = StatCard("Seed")
+        self.sequences_card = StatCard("Sequences")
+        self.bases_card = StatCard("Total bases")
+        self.mean_card = StatCard("Mean length")
+        self.quality_card = StatCard("GC / identity")
+        grid = QGridLayout()
+        for index, card in enumerate(
+            (
+                self.seed_card,
+                self.sequences_card,
+                self.bases_card,
+                self.mean_card,
+                self.quality_card,
+            )
+        ):
+            grid.addWidget(card, index // 3, index % 3)
+        layout.addLayout(grid)
+        self.summary = QLabel("Generate a preview or a full run to explore results.")
+        self.summary.setWordWrap(True)
+        self.summary.setObjectName("Muted")
+        layout.addWidget(self.summary)
+        layout.addStretch(1)
+
+    def set_result(self, result: RunResult) -> None:
+        self.seed_card.set_value(str(result.seed))
+        self.sequences_card.set_value(str(result.summary.total_sequences))
+        self.bases_card.set_value(f"{result.summary.total_bases:,}")
+        self.mean_card.set_value(f"{result.summary.mean_length:.1f} bp")
+        if result.is_alignment and result.alignment_report and result.alignment_report.groups:
+            groups = result.alignment_report.groups
+            identity = sum(group.identity_observed for group in groups) / len(groups)
+            gap = sum(group.gap_rate_observed for group in groups) / len(groups)
+            self.quality_card.title.setText("Identity / gaps")
+            self.quality_card.set_value(f"{identity:.1%} / {gap:.1%}")
+            self.summary.setText(
+                f"{len(groups)} alignment group(s). "
+                f"Seed {result.seed}. "
+                + ("Sampled preview." if result.sampled else "Full generation.")
+            )
+        else:
+            gc = result.summary.gc or 0.0
+            self.quality_card.title.setText("GC content")
+            self.quality_card.set_value(f"{gc:.1%}")
+            self.summary.setText(
+                f"{len(result.random_report.batches) if result.random_report else 0} batch(es). "
+                f"Seed {result.seed}. "
+                + ("Sampled preview." if result.sampled else "Full generation.")
+            )
+
+
+class ChartsStatsView(QWidget):
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        layout = QVBoxLayout(self)
+        top = QHBoxLayout()
+        composition_box = QVBoxLayout()
+        composition_box.addWidget(QLabel("Composition"))
+        self.composition = CompositionBar()
+        composition_box.addWidget(self.composition)
+        length_box = QVBoxLayout()
+        length_box.addWidget(QLabel("Length distribution"))
+        self.lengths = MiniHistogram()
+        self.lengths.setMinimumHeight(170)
+        length_box.addWidget(self.lengths)
+        top.addLayout(composition_box, 1)
+        top.addLayout(length_box, 1)
+        layout.addLayout(top)
+        self.metric_chart = MiniBars()
+        self.metric_chart.setMinimumHeight(170)
+        layout.addWidget(self.metric_chart)
+        self.table = QTableWidget()
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.verticalHeader().setVisible(False)
+        self.table.horizontalHeader().setStretchLastSection(True)
+        layout.addWidget(self.table, 1)
+
+    def set_result(self, result: RunResult) -> None:
+        self.composition.set_composition(result.summary.composition)
+        self.lengths.set_values([sequence.length for sequence in result.sequences])
+        if result.is_alignment and result.alignment_report and result.alignment_report.groups:
+            groups = result.alignment_report.groups
+            self.metric_chart.set_data(
+                [
+                    (
+                        group.group_id,
+                        group.identity_observed,
+                        DATA_COLORS["observed"],
+                    )
+                    for group in groups[:8]
+                ]
+                + [
+                    (
+                        f"{group.group_id} gaps",
+                        group.gap_rate_observed,
+                        DATA_COLORS["gap"],
+                    )
+                    for group in groups[:8]
+                ]
+            )
+            headers = [
+                "Group",
+                "Locus",
+                "N",
+                "Identity target",
+                "Identity observed",
+                "Gap target",
+                "Gap observed",
+                "Variable target",
+                "Variable observed",
+            ]
+            self.table.setColumnCount(len(headers))
+            self.table.setHorizontalHeaderLabels(headers)
+            self.table.setRowCount(len(groups))
+            for row, group in enumerate(groups):
+                values = [
+                    group.group_id,
+                    group.locus,
+                    str(group.sequence_count),
+                    f"{group.identity_target:.4f}",
+                    f"{group.identity_observed:.4f}",
+                    f"{group.gap_rate_target:.4f}",
+                    f"{group.gap_rate_observed:.4f}",
+                    f"{group.variable_positions_target:.4f}",
+                    f"{group.variable_positions_observed:.4f}",
+                ]
+                for column, value in enumerate(values):
+                    self.table.setItem(row, column, QTableWidgetItem(value))
+        else:
+            batches = result.random_report.batches if result.random_report else []
+            self.metric_chart.set_data(
+                [
+                    (batch.base_id, batch.ave_len, DATA_COLORS["observed"])
+                    for batch in batches
+                ]
+            )
+            headers = ["Batch", "N", "Mean length", "SD", "GC", "Ambiguous"]
+            self.table.setColumnCount(len(headers))
+            self.table.setHorizontalHeaderLabels(headers)
+            self.table.setRowCount(len(batches))
+            for row, batch in enumerate(batches):
+                values = [
+                    batch.base_id,
+                    str(batch.sequence_num),
+                    f"{batch.ave_len:.1f}",
+                    f"{batch.sd_len:.1f}",
+                    f"{batch.gc:.4f}" if batch.gc is not None else "—",
+                    f"{batch.ambiguous_fraction:.4f}",
+                ]
+                for column, value in enumerate(values):
+                    self.table.setItem(row, column, QTableWidgetItem(value))
+
+
+class SequenceTableModel(QAbstractTableModel):
+    HEADERS = ["ID", "Group", "Length", "Identity", "Gaps", "Locus"]
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._result: RunResult | None = None
+        self._stats: dict[str, AlignmentSequenceStats] = {}
+
+    def set_result(self, result: RunResult) -> None:
+        self.beginResetModel()
+        self._result = result
+        self._stats = {}
+        if result.alignment_report:
+            for group in result.alignment_report.groups:
+                for sequence in group.sequences:
+                    self._stats[sequence.identifier] = sequence
+        self.endResetModel()
+
+    def rowCount(self, parent: QModelIndex = _INVALID_INDEX) -> int:
+        if parent.isValid() or self._result is None:
+            return 0
+        return len(self._result.sequences)
+
+    def columnCount(self, parent: QModelIndex = _INVALID_INDEX) -> int:
+        return 0 if parent.isValid() else len(self.HEADERS)
+
+    def headerData(self, section: int, orientation: Qt.Orientation, role: int = Qt.ItemDataRole.DisplayRole):
+        if role == Qt.ItemDataRole.DisplayRole and orientation == Qt.Orientation.Horizontal:
+            return self.HEADERS[section]
+        return None
+
+    def data(self, index: QModelIndex, role: int = Qt.ItemDataRole.DisplayRole):
+        if not index.isValid() or self._result is None:
+            return None
+        sequence = self._result.sequences[index.row()]
+        stats = self._stats.get(sequence.identifier)
+        if role == Qt.ItemDataRole.DisplayRole:
+            return [
+                sequence.identifier,
+                sequence.group or "—",
+                str(sequence.length),
+                f"{stats.identity:.4f}" if stats else "—",
+                f"{stats.gap_rate:.4f}" if stats else "—",
+                sequence.locus or "—",
+            ][index.column()]
+        if role == Qt.ItemDataRole.TextAlignmentRole and index.column() in (2, 3, 4):
+            return Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        return None
+
+
+class SequencesView(QWidget):
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        layout = QVBoxLayout(self)
+        self.model = SequenceTableModel()
+        self.table = QTableView()
+        self.table.setModel(self.model)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.verticalHeader().setVisible(False)
+        self.table.horizontalHeader().setStretchLastSection(True)
+        self.detail = QPlainTextEdit()
+        self.detail.setReadOnly(True)
+        font = QFont("Monospace")
+        font.setStyleHint(QFont.StyleHint.Monospace)
+        font.setPointSizeF(9.5)
+        self.detail.setFont(font)
+        self.detail.setPlaceholderText("Select a sequence to inspect it.")
+        self.copy_button = QPushButton("Copy sequence")
+        self.copy_button.clicked.connect(self._copy_current)
+        self.table.selectionModel().selectionChanged.connect(self._show_selected)
+        layout.addWidget(self.table, 2)
+        bottom = QHBoxLayout()
+        bottom.addWidget(self.detail, 1)
+        side = QVBoxLayout()
+        side.addWidget(self.copy_button)
+        side.addStretch(1)
+        bottom.addLayout(side)
+        layout.addLayout(bottom, 1)
+        self._result: RunResult | None = None
+
+    def set_result(self, result: RunResult) -> None:
+        self._result = result
+        self.model.set_result(result)
+        self.detail.clear()
+        if result.sequences:
+            self.table.selectRow(0)
+
+    def _show_selected(self) -> None:
+        if self._result is None or self._result.sequences_file is None:
+            return
+        rows = self.table.selectionModel().selectedRows()
+        if not rows:
+            return
+        sequence = self._result.sequences[rows[0].row()]
+        text = read_sequence(self._result.sequences_file, sequence)
+        self.detail.setPlainText(
+            f">{sequence.identifier} {sequence.description}\n{text}"
+        )
+
+    def _copy_current(self) -> None:
+        QGuiApplication.clipboard().setText(self.detail.toPlainText())
+
+
+class AlignmentModel(QAbstractTableModel):
+    def __init__(self) -> None:
+        super().__init__()
+        self._rows: list[tuple[str, str, str]] = []
+        self._reference = ""
+        self._reference_index: int | None = None
+
+    def set_rows(self, rows: list[tuple[str, str, str]]) -> None:
+        self.beginResetModel()
+        self._rows = rows
+        self._reference = ""
+        self._reference_index = None
+        for index, (_identifier, description, sequence) in enumerate(rows):
+            if "[reference=true]" in description:
+                self._reference = sequence
+                self._reference_index = index
+                break
+        self.endResetModel()
+
+    def rowCount(self, parent: QModelIndex = _INVALID_INDEX) -> int:
+        return 0 if parent.isValid() else len(self._rows)
+
+    def columnCount(self, parent: QModelIndex = _INVALID_INDEX) -> int:
+        if parent.isValid() or not self._rows:
+            return 0
+        return max(len(sequence) for _identifier, _description, sequence in self._rows)
+
+    def headerData(self, section: int, orientation: Qt.Orientation, role: int = Qt.ItemDataRole.DisplayRole):
+        if role != Qt.ItemDataRole.DisplayRole:
+            return None
+        if orientation == Qt.Orientation.Vertical:
+            return self._rows[section][0]
+        return str(section + 1)
+
+    def data(self, index: QModelIndex, role: int = Qt.ItemDataRole.DisplayRole):
+        if not index.isValid():
+            return None
+        sequence = self._rows[index.row()][2]
+        symbol = sequence[index.column()] if index.column() < len(sequence) else ""
+        if role == Qt.ItemDataRole.DisplayRole:
+            return symbol
+        if role == Qt.ItemDataRole.ToolTipRole:
+            reference_symbol = (
+                self._reference[index.column()]
+                if self._reference and index.column() < len(self._reference)
+                else ""
+            )
+            return (
+                f"{self._rows[index.row()][0]} · position {index.column() + 1}\n"
+                f"Reference: {reference_symbol}\nObserved: {symbol}"
+            )
+        if role == Qt.ItemDataRole.TextAlignmentRole:
+            return Qt.AlignmentFlag.AlignCenter
+        return None
+
+    def is_reference(self, row: int) -> bool:
+        return self._reference_index == row
+
+    def reference_symbol(self, column: int) -> str:
+        return self._reference[column] if column < len(self._reference) else ""
+
+    def reference_sequence(self) -> str:
+        return self._reference
+
+
+class AlignmentDelegate(QStyledItemDelegate):
+    def paint(self, painter, option, index: QModelIndex) -> None:
+        symbol = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
+        model = index.model()
+        reference = model.reference_symbol(index.column()) if hasattr(model, "reference_symbol") else ""
+        is_reference = model.is_reference(index.row()) if hasattr(model, "is_reference") else False
+        painter.save()
+        if option.state & QStyle.StateFlag.State_Selected:
+            painter.fillRect(option.rect, option.palette.highlight())
+            text_color = option.palette.highlightedText().color()
+        else:
+            text_color = option.palette.text().color()
+            if symbol == "-":
+                painter.fillRect(option.rect, option.palette.alternateBase())
+                text_color = option.palette.placeholderText().color()
+            elif symbol and reference and not is_reference and symbol != reference:
+                highlight = QColor("#D32F2F")
+                highlight.setAlpha(55)
+                painter.fillRect(option.rect, highlight)
+            elif symbol:
+                color = sequence_color(symbol)
+                color.setAlpha(38)
+                painter.fillRect(option.rect, color)
+        painter.setPen(text_color)
+        painter.drawText(option.rect, Qt.AlignmentFlag.AlignCenter, symbol)
+        if symbol and reference and not is_reference and symbol != reference and symbol != "-":
+            painter.setPen(QColor("#D32F2F"))
+            painter.drawLine(
+                option.rect.left() + 2,
+                option.rect.bottom() - 2,
+                option.rect.right() - 2,
+                option.rect.bottom() - 2,
+            )
+        painter.restore()
+
+
+
+
+class ConservationOverview(QWidget):
+    """Compressed overview of an alignment, with a draggable viewport."""
+
+    seeked = pyqtSignal(float)
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._rows: list[tuple[str, str, str]] = []
+        self._conservation: list[float] = []
+        self._gap_fraction: list[float] = []
+        self._value = 0
+        self._maximum = 0
+        self._page = 0
+        self.setMinimumHeight(28)
+        self.setMaximumHeight(34)
+        self.setAccessibleName("Alignment conservation overview")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def set_rows(self, rows: list[tuple[str, str, str]]) -> None:
+        self._rows = rows
+        columns = max((len(sequence) for _identifier, _description, sequence in rows), default=0)
+        conservation: list[float] = []
+        gaps: list[float] = []
+        for column in range(columns):
+            values = [
+                sequence[column]
+                for _identifier, _description, sequence in rows
+                if column < len(sequence)
+            ]
+            gap_count = sum(1 for value in values if value == "-")
+            non_gap = [value for value in values if value != "-"]
+            if non_gap:
+                counts: dict[str, int] = {}
+                for value in non_gap:
+                    counts[value] = counts.get(value, 0) + 1
+                conservation.append(max(counts.values()) / len(non_gap))
+            else:
+                conservation.append(0.0)
+            gaps.append(gap_count / len(values) if values else 0.0)
+        self._conservation = conservation
+        self._gap_fraction = gaps
+        self.setAccessibleDescription(
+            f"{len(rows)} rows, {columns} columns"
+        )
+        self.update()
+
+    def set_viewport(self, value: int, maximum: int, page: int) -> None:
+        self._value = value
+        self._maximum = maximum
+        self._page = page
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        rect = self.rect()
+        painter.fillRect(rect, self.palette().base())
+        if not self._conservation:
+            painter.setPen(self.palette().placeholderText().color())
+            painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, "No alignment loaded")
+            return
+        width = rect.width()
+        count = len(self._conservation)
+        for pixel in range(width):
+            start = int(pixel * count / max(1, width))
+            end = max(start + 1, int((pixel + 1) * count / max(1, width)))
+            values = self._conservation[start:end]
+            gaps = self._gap_fraction[start:end]
+            if not values:
+                continue
+            consensus = sum(values) / len(values)
+            gap = sum(gaps) / len(gaps)
+            if gap > 0.5:
+                color = QColor(self.palette().placeholderText().color())
+                color.setAlpha(90)
+            else:
+                color = QColor("#0072B2")
+                color.setAlpha(int(45 + 170 * consensus))
+            painter.setPen(color)
+            painter.drawLine(pixel, 4, pixel, rect.height() - 4)
+        if self._maximum > 0:
+            viewport_x = width * self._value / self._maximum
+            viewport_w = max(8.0, width * self._page / (self._maximum + self._page))
+            painter.setPen(self.palette().highlight().color())
+            painter.drawRect(
+                int(viewport_x), 1, int(viewport_w), rect.height() - 2
+            )
+
+    def mousePressEvent(self, event) -> None:
+        self._seek(event.position().x())
+
+    def mouseMoveEvent(self, event) -> None:
+        if event.buttons() & Qt.MouseButton.LeftButton:
+            self._seek(event.position().x())
+
+    def _seek(self, x: float) -> None:
+        if self.width() <= 0:
+            return
+        self.seeked.emit(max(0.0, min(1.0, x / self.width())))
+
+
+class AlignmentView(QWidget):
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        layout = QVBoxLayout(self)
+        controls = QHBoxLayout()
+        controls.addWidget(QLabel("Group"))
+        self.group_combo = QComboBox()
+        self.group_combo.currentIndexChanged.connect(self._load_group)
+        controls.addWidget(self.group_combo)
+        controls.addWidget(QLabel("Column width"))
+        self.zoom = QSpinBox()
+        self.zoom.setRange(8, 32)
+        self.zoom.setValue(16)
+        self.zoom.valueChanged.connect(self._set_column_width)
+        controls.addWidget(self.zoom)
+        controls.addWidget(QLabel("Go to"))
+        self.position = QSpinBox()
+        self.position.setRange(1, 1)
+        self.position.valueChanged.connect(self._go_to_position)
+        controls.addWidget(self.position)
+        self.find_edit = QLineEdit()
+        self.find_edit.setPlaceholderText("Find motif")
+        self.find_edit.setFixedWidth(120)
+        self.find_edit.returnPressed.connect(self._find_motif)
+        controls.addWidget(self.find_edit)
+        self.find_button = QPushButton("Find")
+        self.find_button.clicked.connect(self._find_motif)
+        controls.addWidget(self.find_button)
+        self.copy_button = QPushButton("Copy FASTA")
+        self.copy_button.clicked.connect(self._copy_fasta)
+        controls.addWidget(self.copy_button)
+        controls.addStretch(1)
+        layout.addLayout(controls)
+        self.conservation = ConservationOverview()
+        self.conservation.seeked.connect(self._seek_alignment)
+        layout.addWidget(self.conservation)
+        self.model = AlignmentModel()
+        self.table = QTableView()
+        self.table.setModel(self.model)
+        self.table.setItemDelegate(AlignmentDelegate(self.table))
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectItems)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setShowGrid(False)
+        self.table.verticalHeader().setDefaultSectionSize(20)
+        self.table.verticalHeader().setMinimumWidth(140)
+        self.table.horizontalHeader().setDefaultSectionSize(16)
+        layout.addWidget(self.table, 1)
+        self.legend = QLabel("Reference row (when present) · '-' gap · red underline mismatch")
+        self.legend.setObjectName("Muted")
+        layout.addWidget(self.legend)
+        self.table.horizontalScrollBar().valueChanged.connect(
+            self._update_conservation_viewport
+        )
+        self._result: RunResult | None = None
+
+    def set_result(self, result: RunResult) -> None:
+        self._result = result
+        self.group_combo.blockSignals(True)
+        self.group_combo.clear()
+        keys = sorted(result.aligned_files)
+        for key in keys:
+            self.group_combo.addItem(key)
+        self.group_combo.blockSignals(False)
+        if keys:
+            self.group_combo.setCurrentIndex(0)
+            self._load_group()
+
+    def _load_group(self) -> None:
+        if self._result is None:
+            return
+        group = self.group_combo.currentText()
+        path = self._result.aligned_files.get(group)
+        if path is None or not path.exists():
+            self.model.set_rows([])
+            return
+        rows = load_aligned_fasta(path)
+        self.model.set_rows(rows)
+        self.conservation.set_rows(rows)
+        self._set_column_width(self.zoom.value())
+        self._update_conservation_viewport()
+        maximum = max((len(sequence) for _id, _desc, sequence in rows), default=1)
+        self.position.blockSignals(True)
+        self.position.setRange(1, max(1, maximum))
+        self.position.setValue(1)
+        self.position.blockSignals(False)
+
+    def _set_column_width(self, width: int) -> None:
+        self.table.horizontalHeader().setDefaultSectionSize(width)
+        self._update_conservation_viewport()
+
+    def _seek_alignment(self, fraction: float) -> None:
+        bar = self.table.horizontalScrollBar()
+        bar.setValue(int(fraction * bar.maximum()))
+
+    def _update_conservation_viewport(self, *_args) -> None:
+        bar = self.table.horizontalScrollBar()
+        self.conservation.set_viewport(
+            bar.value(), bar.maximum(), bar.pageStep()
+        )
+
+    def _find_motif(self) -> None:
+        motif = self.find_edit.text().strip().upper()
+        if not motif:
+            return
+        reference = self.model.reference_sequence()
+        position = reference.find(motif)
+        if position < 0:
+            self.legend.setText("Motif not found in the reference row")
+            return
+        self.legend.setText(
+            "Reference row (when present) · '-' gap · red underline mismatch"
+        )
+        self.table.setCurrentIndex(self.model.index(0, position))
+        self._go_to_position(position + 1)
+
+    def _go_to_position(self, position: int) -> None:
+        if self.model.columnCount() == 0:
+            return
+        self.table.scrollTo(
+            self.model.index(0, max(0, min(position - 1, self.model.columnCount() - 1))),
+            QAbstractItemView.ScrollHint.PositionAtCenter,
+        )
+
+    def _copy_fasta(self) -> None:
+        if self._result is None:
+            return
+        group = self.group_combo.currentText()
+        path = self._result.aligned_files.get(group)
+        if path is None:
+            return
+        QGuiApplication.clipboard().setText(path.read_text(encoding="utf-8"))
+
+
+class ResultsPanel(QTabWidget):
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.overview = OverviewView()
+        self.charts = ChartsStatsView()
+        self.sequences = SequencesView()
+        self.alignments = AlignmentView()
+        self.addTab(self.overview, "Overview")
+        self.addTab(self.charts, "Charts & Stats")
+        self.addTab(self.sequences, "Sequences")
+        self.addTab(self.alignments, "Alignments")
+        self.setTabEnabled(self.indexOf(self.alignments), False)
+        self._result: RunResult | None = None
+
+    def set_result(self, result: RunResult) -> None:
+        self._result = result
+        self.overview.set_result(result)
+        self.charts.set_result(result)
+        self.sequences.set_result(result)
+        self.alignments.set_result(result)
+        index = self.indexOf(self.alignments)
+        self.setTabEnabled(index, result.is_alignment)
+
+    def clear(self) -> None:
+        self._result = None

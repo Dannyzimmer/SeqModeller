@@ -1,4 +1,4 @@
-"""Small Qt helpers shared by the main window."""
+"""Small Qt helpers shared by the UI."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 
 from PyQt6.QtCore import QModelIndex, QSignalBlocker, Qt
-from PyQt6.QtWidgets import QDoubleSpinBox, QSlider, QSpinBox, QStyledItemDelegate
+from PyQt6.QtWidgets import QDoubleSpinBox, QStyledItemDelegate
 
 
 @contextmanager
@@ -16,30 +16,6 @@ def block_signals(*widgets) -> Iterator[None]:
         yield
     finally:
         del blockers
-
-
-def set_spin_value(spinbox: QSpinBox | QDoubleSpinBox, value) -> None:
-    with block_signals(spinbox):
-        spinbox.setValue(value)
-
-
-def sync_slider(slider: QSlider, value: int) -> None:
-    with block_signals(slider):
-        if value > slider.maximum():
-            slider.setMaximum(value)
-        slider.setValue(value)
-
-
-def bind_slider_spinbox(slider: QSlider, spinbox: QSpinBox) -> None:
-    """Keep a slider and a spin box in sync without clamping the spin box.
-
-    The spin box is the source of truth.  When it receives a value larger than
-    the slider range, the range is extended instead of silently reducing the
-    user's value (the bug present in the old implementation).
-    """
-
-    spinbox.valueChanged.connect(lambda value: sync_slider(slider, value))
-    slider.valueChanged.connect(spinbox.setValue)
 
 
 class WeightDelegate(QStyledItemDelegate):

@@ -17,7 +17,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 VERSION_FILE = ROOT / "seqmodeller" / "resources" / "version.json"
 ABOUT_UI = ROOT / "seqmodeller" / "resources" / "about.ui"
-APP_UI = ROOT / "seqmodeller" / "resources" / "app.ui"
 README = ROOT / "README.md"
 
 
@@ -56,11 +55,6 @@ def main() -> int:
     count += replace_in_file(
         ABOUT_UI,
         r"(\[SeqModeller\]\([^)]+\) \*v)[0-9]+\.[0-9]+\.[0-9]+(\*)",
-        rf"\g<1>{version}\g<2>",
-    )
-    count += replace_in_file(
-        APP_UI,
-        r"(<string>SeqModeller - v)[0-9]+\.[0-9]+\.[0-9]+(</string>)",
         rf"\g<1>{version}\g<2>",
     )
     count += replace_in_file(

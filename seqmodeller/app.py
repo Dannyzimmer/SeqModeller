@@ -11,8 +11,11 @@ from PyQt6.QtWidgets import QApplication, QMessageBox
 from .errors import GeneratorUnavailable
 from .paths import app_version, resource_path
 from .services.fastamodeller_cli import FastamodellerCli
+from .services.run_service import RunService
 from .services.session import SessionStore
+from .services.workspace import WorkspaceManager
 from .ui.main_window import MainWindow
+from .ui.theme import apply_theme
 
 
 def _run_fastamodeller_mode() -> None:
@@ -37,19 +40,24 @@ def main() -> None:
     QCoreApplication.setApplicationName("SeqModeller")
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
+    apply_theme(app)
     app.setApplicationVersion(app_version())
     icon_path = resource_path("images", "icon.ico")
     if icon_path.exists():
         app.setWindowIcon(QIcon(str(icon_path)))
 
-    generator = FastamodellerCli()
+    cli = FastamodellerCli()
+    service = RunService(cli=cli, workspace=WorkspaceManager())
     session = SessionStore()
-    window = MainWindow(generator, session)
+    window = MainWindow(service, session)
     window.show()
 
     try:
-        generator.ensure_available()
+        cli.ensure_available()
     except GeneratorUnavailable as exc:
+        window.state.settings.auto_preview = False
+        window.auto_preview.setChecked(False)
+        window._preview_timer.stop()
         QMessageBox.warning(
             window,
             "fastamodeller not found",

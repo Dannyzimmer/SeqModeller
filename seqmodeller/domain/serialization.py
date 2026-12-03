@@ -7,9 +7,12 @@ from typing import Any
 
 from ..errors import ConfigFormatError
 from .models import (
+    MODE_ALIGNMENT,
+    AlignmentGroup,
     AppState,
     GeneralSettings,
     InsertSpec,
+    ReferenceSpec,
     RepeatSpec,
     SequenceBatch,
 )
@@ -183,6 +186,8 @@ def config_to_state(
 ) -> tuple[AppState, list[ValidationIssue]]:
     """Parse a configuration mapping, migrating old SeqModeller files."""
     data = _mapping(raw, "configuration")
+    if "groups" in data:
+        return alignment_config_to_state(data)
     issues: list[ValidationIssue] = []
 
     molecule_value = str(data.get("molecule", "dna")).strip().lower()
@@ -303,3 +308,302 @@ def state_to_config(state: AppState) -> dict[str, Any]:
             for batch in state.batches.values()
         ],
     }
+
+
+def _batch_to_config(batch: SequenceBatch, molecule_key: str) -> dict[str, Any]:
+    molecule = get_molecule(molecule_key)
+    return {
+        "base_id": batch.base_id,
+        "generate": batch.generate,
+        "min_len": batch.min_len,
+        "max_len": batch.max_len,
+        "proportion": {
+            symbol: float(weight) for symbol, weight in batch.composition.items()
+        },
+        "repeats": [
+            {
+                "likelihood": repeat.likelihood,
+                "pattern": molecule.normalize_sequence(repeat.pattern),
+                "pattern_min_reps": repeat.pattern_min_reps,
+                "pattern_max_reps": repeat.pattern_max_reps,
+            }
+            for repeat in batch.repeats
+        ],
+        "inserts": [
+            {
+                "total": insert.total,
+                "min_split": insert.min_split,
+                "max_split": insert.max_split,
+                "ave_gap": insert.ave_gap,
+                "sd_gap": insert.sd_gap,
+                "mutation_rate": insert.mutation_rate,
+                "sequence": molecule.normalize_sequence(insert.sequence),
+            }
+            for insert in batch.inserts
+        ],
+    }
+
+
+def alignment_config_to_state(
+    raw: Mapping[str, Any] | Any,
+) -> tuple[AppState, list[ValidationIssue]]:
+    data = _mapping(raw, "configuration")
+    issues: list[ValidationIssue] = []
+    molecule_value = str(data.get("molecule", "dna")).strip().lower()
+    if molecule_value not in MOLECULES:
+        issues.append(
+            ValidationIssue(
+                "molecule",
+                f"unknown molecule '{molecule_value}'. Valid values: "
+                f"{', '.join(sorted(MOLECULES))}",
+            )
+        )
+        molecule_value = "dna"
+
+    settings = GeneralSettings(
+        molecule=molecule_value,
+        id_padding=_to_int(data.get("id_padding", 4), "id_padding", 4, issues),
+        seq_wrap=_parse_seq_wrap(data.get("seq_wrap", 70), issues),
+        seed=_parse_seed(data.get("seed", False), issues),
+    )
+
+    reference = ReferenceSpec()
+    genome_raw = data.get("genome")
+    if genome_raw is not None:
+        genome = _mapping(genome_raw, "genome")
+        source = str(genome.get("source", "")).strip().lower()
+        if not source:
+            source = "fasta" if genome.get("path") else "generate"
+        if source == "fasta":
+            reference.source = "fasta"
+            reference.path = str(genome.get("path", "")).strip()
+        elif source == "generate":
+            reference.source = "generate"
+            sequences_raw = genome.get("sequences", [])
+            if not isinstance(sequences_raw, Sequence) or isinstance(
+                sequences_raw, (str, bytes)
+            ):
+                issues.append(
+                    ValidationIssue("genome.sequences", "must be a JSON array")
+                )
+                sequences_raw = []
+            if sequences_raw:
+                temp, batch_issues = config_to_state(
+                    {
+                        "molecule": molecule_value,
+                        "id_padding": settings.id_padding,
+                        "seq_wrap": settings.seq_wrap or False,
+                        "seed": settings.seed or False,
+                        "sequences": sequences_raw,
+                    }
+                )
+                reference.batches = temp.batches
+                issues.extend(batch_issues)
+        else:
+            issues.append(
+                ValidationIssue(
+                    "genome.source", "must be 'generate' or 'fasta'"
+                )
+            )
+            reference.source = "generate"
+
+    groups_raw = data.get("groups", [])
+    if not isinstance(groups_raw, Sequence) or isinstance(
+        groups_raw, (str, bytes)
+    ):
+        raise ConfigFormatError("'groups' must be a JSON array")
+    groups: list[AlignmentGroup] = []
+    seen: set[str] = set()
+    for index, group_raw in enumerate(groups_raw):
+        path = f"groups[{index}]"
+        group_map = _mapping(group_raw, path)
+        group_id = str(group_map.get("id", "")).strip()
+        if not group_id:
+            raise ConfigFormatError(f"'{path}.id' cannot be empty")
+        if group_id in seen:
+            raise ConfigFormatError(f"Duplicate group id '{group_id}'")
+        seen.add(group_id)
+
+        use_locus = group_map.get("locus") is not None
+        contig = ""
+        locus_start = 1
+        locus_end = 1000
+        region_min = 1000
+        region_max = 2000
+        if use_locus:
+            locus = _mapping(group_map["locus"], f"{path}.locus")
+            contig = str(locus.get("contig", "")).strip()
+            locus_start = _to_int(
+                locus.get("start", 1), f"{path}.locus.start", 1, issues, minimum=1
+            )
+            locus_end = _to_int(
+                locus.get("end", 1000), f"{path}.locus.end", 1000, issues, minimum=1
+            )
+            region_min = max(1, locus_end - locus_start + 1)
+            region_max = region_min
+        else:
+            region_map = _mapping(
+                group_map.get("region_len", {"min": 1000, "max": 2000}),
+                f"{path}.region_len",
+            )
+            region_min = _to_int(
+                region_map.get("min", 1000),
+                f"{path}.region_len.min",
+                1000,
+                issues,
+                minimum=1,
+            )
+            region_max = _to_int(
+                region_map.get("max", 2000),
+                f"{path}.region_len.max",
+                2000,
+                issues,
+                minimum=1,
+            )
+
+        gap_map = group_map.get("gap_length") or {}
+        if not isinstance(gap_map, Mapping):
+            gap_map = {}
+            issues.append(
+                ValidationIssue(f"{path}.gap_length", "must be an object")
+            )
+
+        groups.append(
+            AlignmentGroup(
+                group_id=group_id,
+                count=_to_int(
+                    group_map.get("count", 1), f"{path}.count", 1, issues, minimum=1
+                ),
+                region_min=region_min,
+                region_max=region_max,
+                use_locus=use_locus,
+                locus_contig=contig,
+                locus_start=locus_start,
+                locus_end=locus_end,
+                identity=_to_float(
+                    group_map.get("identity", 0.95),
+                    f"{path}.identity",
+                    0.95,
+                    issues,
+                ),
+                gap_rate=_to_float(
+                    group_map.get("gap_rate", 0.0),
+                    f"{path}.gap_rate",
+                    0.0,
+                    issues,
+                ),
+                indel_deletion_fraction=_to_float(
+                    group_map.get("indel_deletion_fraction", 0.5),
+                    f"{path}.indel_deletion_fraction",
+                    0.5,
+                    issues,
+                ),
+                gap_min=_to_int(
+                    gap_map.get("min", 1), f"{path}.gap_length.min", 1, issues
+                ),
+                gap_max=_to_int(
+                    gap_map.get("max", 10), f"{path}.gap_length.max", 10, issues
+                ),
+                gap_mean=_to_float(
+                    gap_map.get("mean", 3.0), f"{path}.gap_length.mean", 3.0, issues
+                ),
+                variable_positions=_to_float(
+                    group_map.get("variable_positions", 0.0),
+                    f"{path}.variable_positions",
+                    0.0,
+                    issues,
+                ),
+                composition=_parse_composition(
+                    group_map.get("proportion"),
+                    molecule_value,
+                    issues,
+                    f"{path}.proportion",
+                ),
+            )
+        )
+
+    state = AppState(
+        mode=MODE_ALIGNMENT,
+        settings=settings,
+        reference=reference,
+        groups=groups,
+    )
+    return state, issues
+
+
+def state_to_alignment_config(state: AppState) -> dict[str, Any]:
+    molecule_key = state.settings.molecule
+    genome: dict[str, Any]
+    if state.reference.source == "fasta":
+        genome = {"source": "fasta", "path": state.reference.path}
+    else:
+        genome = {
+            "source": "generate",
+            "sequences": [
+                _batch_to_config(batch, molecule_key)
+                for batch in state.reference.batches.values()
+            ],
+        }
+
+    groups = []
+    for group in state.groups:
+        item: dict[str, Any] = {
+            "id": group.group_id,
+            "count": group.count,
+            "identity": group.identity,
+            "gap_rate": group.gap_rate,
+            "indel_deletion_fraction": group.indel_deletion_fraction,
+            "variable_positions": group.variable_positions,
+            "proportion": {
+                symbol: float(weight)
+                for symbol, weight in group.composition.items()
+            },
+        }
+        if group.use_locus:
+            item["locus"] = {
+                "contig": group.locus_contig,
+                "start": group.locus_start,
+                "end": group.locus_end,
+            }
+        else:
+            item["region_len"] = {"min": group.region_min, "max": group.region_max}
+        if group.gap_rate > 0:
+            item["gap_length"] = {
+                "min": group.gap_min,
+                "max": group.gap_max,
+                "mean": group.gap_mean,
+            }
+        groups.append(item)
+
+    return {
+        "molecule": molecule_key,
+        "seed": state.settings.seed if state.settings.seed is not None else False,
+        "id_padding": state.settings.id_padding,
+        "seq_wrap": state.settings.seq_wrap if state.settings.seq_wrap is not None else False,
+        "genome": genome,
+        "groups": groups,
+    }
+
+
+def config_for_state(state: AppState) -> dict[str, Any]:
+    if state.mode == MODE_ALIGNMENT:
+        return state_to_alignment_config(state)
+    return state_to_config(state)
+
+
+def state_to_document(state: AppState) -> dict[str, Any]:
+    return {
+        "name": state.name,
+        "mode": state.mode,
+        "config": config_for_state(state),
+        "auto_preview": state.settings.auto_preview,
+    }
+
+
+def state_from_document(raw: Mapping[str, Any] | Any) -> tuple[AppState, list[ValidationIssue]]:
+    data = _mapping(raw, "document")
+    state, issues = config_to_state(data.get("config", data))
+    state.name = str(data.get("name", state.name))
+    state.mode = str(data.get("mode", state.mode))
+    state.settings.auto_preview = bool(data.get("auto_preview", True))
+    return state, issues

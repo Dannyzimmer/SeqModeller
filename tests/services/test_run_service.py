@@ -1,0 +1,116 @@
+from __future__ import annotations
+
+from seqmodeller.domain.models import MODE_ALIGNMENT, AppState
+from seqmodeller.services.analytics import load_aligned_fasta
+from seqmodeller.services.exporter import ExportOptions, ExportService
+from seqmodeller.services.fastamodeller_cli import FastamodellerCli
+from seqmodeller.services.report_parser import parse_report
+from seqmodeller.services.run_service import RunService
+from seqmodeller.services.workspace import WorkspaceManager
+
+
+def make_random_state() -> AppState:
+    state = AppState()
+    state.settings.seed = 7
+    batch = state.new_batch("TEST")
+    batch.generate = 3
+    batch.min_len = 10
+    batch.max_len = 20
+    state.add_batch(batch)
+    return state
+
+
+def make_alignment_state() -> AppState:
+    state = AppState(mode=MODE_ALIGNMENT)
+    state.settings.seed = 11
+    reference = state.new_batch("chr1")
+    reference.generate = 1
+    reference.min_len = 3000
+    reference.max_len = 3000
+    state.reference.batches[reference.base_id] = reference
+    group = state.new_group("G1")
+    group.count = 2
+    group.region_min = 100
+    group.region_max = 150
+    group.identity = 0.9
+    group.gap_rate = 0.02
+    group.gap_min = 1
+    group.gap_max = 4
+    group.gap_mean = 2.0
+    group.variable_positions = 0.05
+    state.add_group(group)
+    return state
+
+
+def test_random_run_and_export(tmp_path):
+    service = RunService(FastamodellerCli(), WorkspaceManager(tmp_path / "cache"))
+    result = service.run(make_random_state(), sampled=False)
+    assert result.seed == 7
+    assert result.summary.total_sequences == 3
+    assert result.report_path is not None
+    report = parse_report(result.report_path)
+    assert getattr(report, "batches", [])
+    destination = tmp_path / "export"
+    written = ExportService().export(
+        result,
+        make_random_state(),
+        ExportOptions(destination=destination, prefix="run", write_stats=True),
+    )
+    assert (destination / "run.fasta").exists()
+    assert (destination / "run_report.txt").exists()
+    assert (destination / "run_config.json").exists()
+    assert (destination / "run_stats.csv").exists()
+    assert written
+
+
+def test_alignment_run_creates_report_and_alignment(tmp_path):
+    service = RunService(FastamodellerCli(), WorkspaceManager(tmp_path / "cache"))
+    state = make_alignment_state()
+    result = service.run(state, sampled=False)
+    assert result.is_alignment
+    assert result.alignment_report is not None
+    assert result.alignment_report.groups[0].group_id == "G1"
+    assert "G1" in result.aligned_files
+    rows = load_aligned_fasta(result.aligned_files["G1"])
+    assert rows
+    assert len({len(sequence) for _identifier, _description, sequence in rows}) == 1
+    assert any("[reference=true]" in description for _id, description, _seq in rows)
+
+    destination = tmp_path / "export_alignment"
+    written = ExportService().export(
+        result,
+        state,
+        ExportOptions(destination=destination, prefix="alignment"),
+    )
+    assert (destination / "alignment.fasta").exists()
+    assert (destination / "alignment_report.txt").exists()
+    assert (destination / "alignment_reference.fasta").exists()
+    assert (destination / "alignment_config.json").exists()
+    assert (destination / "aligned" / "G1.aligned.fa").exists()
+    assert written
+
+
+def test_catalog_cli(tmp_path):
+    genome = tmp_path / "genome.fa"
+    genome.write_text(">chr1\nACGT\n>chr2\nTTTT\n", encoding="utf-8")
+    payload = FastamodellerCli().catalog(genome)
+    assert payload["count"] == 2
+    assert payload["contigs"][0] == {"name": "chr1", "length": 4}
+
+
+def test_preview_seed_and_reference_cache(tmp_path):
+    service = RunService(FastamodellerCli(), WorkspaceManager(tmp_path / "cache"))
+    random_state = make_random_state()
+    random_state.settings.seed = None
+    random_result = service.run(random_state, sampled=True, preview_seed=99)
+    assert random_result.seed == 99
+    assert random_result.sampled
+
+    alignment_state = make_alignment_state()
+    alignment_state.settings.seed = None
+    first = service.run(alignment_state, sampled=True, preview_seed=123)
+    second = service.run(alignment_state, sampled=True, preview_seed=123)
+    assert first.seed == 123
+    assert second.seed == 123
+    assert first.genome_path == second.genome_path
+    assert first.genome_path is not None and first.genome_path.exists()

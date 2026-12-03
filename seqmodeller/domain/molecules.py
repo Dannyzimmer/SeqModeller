@@ -18,6 +18,14 @@ class Molecule:
     def allowed(self) -> frozenset[str]:
         return frozenset(self.canonical + self.ambiguous + self.extra)
 
+    @property
+    def gc_symbols(self) -> frozenset[str]:
+        return frozenset("GC") if self.nucleic else frozenset()
+
+    @property
+    def gc_denominator(self) -> frozenset[str]:
+        return frozenset(self.canonical) if self.nucleic else frozenset()
+
     def sorted_symbols(self) -> list[str]:
         return [*self.canonical, *self.ambiguous, *self.extra]
 

@@ -1,8 +1,8 @@
 """Application state models.
 
-The GUI keeps a single :class:`AppState` instance.  All widgets read from and
-write to these plain Python objects, which keeps the presentation layer free of
-business rules and makes the state easy to test.
+The GUI keeps a single :class:`AppState` instance.  The state supports both
+random sequence batches and synthetic alignments while keeping the presentation
+layer free of business rules.
 """
 
 from __future__ import annotations
@@ -10,6 +10,9 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from .molecules import DEFAULT_MOLECULE, Molecule, get_molecule
+
+MODE_RANDOM = "random"
+MODE_ALIGNMENT = "alignment"
 
 
 @dataclass
@@ -73,11 +76,66 @@ class SequenceBatch:
 
 
 @dataclass
+class AlignmentGroup:
+    group_id: str
+    count: int = 5
+    region_min: int = 1000
+    region_max: int = 2000
+    use_locus: bool = False
+    locus_contig: str = ""
+    locus_start: int = 1
+    locus_end: int = 1000
+    identity: float = 0.95
+    gap_rate: float = 0.0
+    indel_deletion_fraction: float = 0.5
+    gap_min: int = 1
+    gap_max: int = 10
+    gap_mean: float = 3.0
+    variable_positions: float = 0.0
+    composition: dict[str, float] = field(default_factory=dict)
+
+    def copy(self) -> AlignmentGroup:
+        return AlignmentGroup(
+            group_id=self.group_id,
+            count=self.count,
+            region_min=self.region_min,
+            region_max=self.region_max,
+            use_locus=self.use_locus,
+            locus_contig=self.locus_contig,
+            locus_start=self.locus_start,
+            locus_end=self.locus_end,
+            identity=self.identity,
+            gap_rate=self.gap_rate,
+            indel_deletion_fraction=self.indel_deletion_fraction,
+            gap_min=self.gap_min,
+            gap_max=self.gap_max,
+            gap_mean=self.gap_mean,
+            variable_positions=self.variable_positions,
+            composition=dict(self.composition),
+        )
+
+
+@dataclass
+class ReferenceSpec:
+    source: str = "generate"
+    path: str = ""
+    batches: dict[str, SequenceBatch] = field(default_factory=dict)
+
+    def copy(self) -> ReferenceSpec:
+        return ReferenceSpec(
+            source=self.source,
+            path=self.path,
+            batches={key: batch.copy() for key, batch in self.batches.items()},
+        )
+
+
+@dataclass
 class GeneralSettings:
     molecule: str = DEFAULT_MOLECULE.key
     id_padding: int = 4
     seq_wrap: int | None = 70
     seed: int | None = None
+    auto_preview: bool = True
 
     @property
     def molecule_info(self) -> Molecule:
@@ -100,44 +158,90 @@ class OutputPaths:
 
 @dataclass
 class AppState:
+    name: str = "Untitled experiment"
+    mode: str = MODE_RANDOM
     settings: GeneralSettings = field(default_factory=GeneralSettings)
     batches: dict[str, SequenceBatch] = field(default_factory=dict)
+    reference: ReferenceSpec = field(default_factory=ReferenceSpec)
+    groups: list[AlignmentGroup] = field(default_factory=list)
     output: OutputPaths = field(default_factory=OutputPaths)
     current_config_path: str | None = None
     dirty: bool = False
 
-    def new_batch(self, base_id: str) -> SequenceBatch:
+    @property
+    def is_alignment(self) -> bool:
+        return self.mode == MODE_ALIGNMENT
+
+    def new_batch(self, base_id: str, *, reference: bool = False) -> SequenceBatch:
         molecule = self.settings.molecule_info
         return SequenceBatch(
             base_id=base_id,
             composition=molecule.default_composition(),
         )
 
-    def add_batch(self, batch: SequenceBatch) -> None:
-        if batch.base_id in self.batches:
+    def new_group(self, group_id: str) -> AlignmentGroup:
+        molecule = self.settings.molecule_info
+        return AlignmentGroup(
+            group_id=group_id,
+            composition=molecule.default_composition(),
+        )
+
+    def add_batch(self, batch: SequenceBatch, *, reference: bool = False) -> None:
+        target = self.reference.batches if reference else self.batches
+        if batch.base_id in target:
             raise ValueError(f"Duplicate base_id: {batch.base_id}")
-        self.batches[batch.base_id] = batch
+        target[batch.base_id] = batch
 
-    def remove_batch(self, base_id: str) -> SequenceBatch | None:
-        return self.batches.pop(base_id, None)
+    def remove_batch(
+        self, base_id: str, *, reference: bool = False
+    ) -> SequenceBatch | None:
+        target = self.reference.batches if reference else self.batches
+        return target.pop(base_id, None)
 
-    def rename_batch(self, old_id: str, new_id: str) -> None:
-        if old_id not in self.batches:
+    def rename_batch(
+        self, old_id: str, new_id: str, *, reference: bool = False
+    ) -> None:
+        target = self.reference.batches if reference else self.batches
+        if old_id not in target:
             raise KeyError(old_id)
-        if new_id in self.batches:
+        if new_id in target:
             raise ValueError(f"Duplicate base_id: {new_id}")
-        items = list(self.batches.items())
-        self.batches.clear()
+        items = list(target.items())
+        target.clear()
         for key, batch in items:
             if key == old_id:
                 batch.base_id = new_id
-                self.batches[new_id] = batch
+                target[new_id] = batch
             else:
-                self.batches[key] = batch
+                target[key] = batch
+
+    def add_group(self, group: AlignmentGroup) -> None:
+        if any(item.group_id == group.group_id for item in self.groups):
+            raise ValueError(f"Duplicate group id: {group.group_id}")
+        self.groups.append(group)
+
+    def remove_group(self, group_id: str) -> AlignmentGroup | None:
+        for index, group in enumerate(self.groups):
+            if group.group_id == group_id:
+                return self.groups.pop(index)
+        return None
+
+    def rename_group(self, old_id: str, new_id: str) -> None:
+        if any(group.group_id == new_id for group in self.groups):
+            raise ValueError(f"Duplicate group id: {new_id}")
+        for group in self.groups:
+            if group.group_id == old_id:
+                group.group_id = new_id
+                return
+        raise KeyError(old_id)
 
     def replace_with(self, other: AppState) -> None:
+        self.name = other.name
+        self.mode = other.mode
         self.settings = other.settings
         self.batches = other.batches
+        self.reference = other.reference
+        self.groups = other.groups
         self.output = other.output
         self.current_config_path = other.current_config_path
         self.dirty = other.dirty

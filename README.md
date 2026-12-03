@@ -2,37 +2,32 @@
 
 ![Version](https://img.shields.io/github/v/tag/Dannyzimmer/SeqModeller)
 
-A PyQt6 desktop application for generating synthetic DNA, RNA and protein
-sequences. SeqModeller is a GUI frontend for the
+SeqModeller is a desktop workbench for generating, exploring and exporting
+synthetic DNA, RNA and protein sequences. It is a PyQt6 frontend for the
 [fastaModeller](https://pypi.org/project/fastamodeller/) command line tool.
 
-<img src="seqmodeller/resources/images/screenshot.png" alt="SeqModeller Interface" width="700"/>
+<img src="seqmodeller/resources/images/screenshot.png" alt="SeqModeller alignment workbench" width="900"/>
 
-## Features
+## What it does
 
-- **DNA, RNA and protein** alphabets, including IUPAC ambiguity symbols.
-- **Per-batch composition** with relative weights, uniform/normalize helpers and
-  add/remove symbol controls.
-- Randomized sequence batches with configurable length ranges and counts.
-- Tandem **repeat patterns** with likelihood and min/max repetition counts.
-- **Inserts** with split points, normally distributed gaps and per-residue
-  mutation rates.
-- **Validation** both in the GUI and through the external
-  `fastamodeller validate` command.
-- Generate **FASTA**, a detailed **report** and a reproducible **config JSON**
-  in any combination.
-- Random or explicit **seeds**; the resolved seed is stored in the exported
-  configuration.
-- **Background generation** with a progress dialog and cancellation.
-- Recent files, associated output paths, last used directory and unsaved-change
-  protection.
-- Import and migration of configurations created by older SeqModeller versions.
+- Generate random sequence batches with configurable composition, repeats,
+  inserts and mutations.
+- Generate synthetic alignments against a generated or existing
+  genome/proteome, with groups, loci, identity, gaps and variable positions.
+- Inspect results immediately: the app generates into an internal cache, not
+  into a user-selected output folder.
+- Explore compact, always-visible charts and a detailed **Charts & Stats** view.
+- Inspect real gapped alignments, including the reference row, mismatches and
+  gaps, in the **Alignments** tab.
+- Export only when the experiment is ready: FASTA, report, aligned FASTA per
+  group, reference, configuration JSON and optional statistics CSV.
+- Reopen recent configurations and continue from an autosaved draft.
 
 ## Requirements
 
 - Python 3.10 or newer.
-- `PyQt6`.
-- The `fastamodeller` command line tool. The pinned version is `1.0.0`.
+- PyQt6.
+- `fastamodeller>=1.3.0`.
 
 ## Installation
 
@@ -56,54 +51,46 @@ python main.py
 
 `fastamodeller` is installed as a Python dependency. SeqModeller looks for the
 `fastamodeller` (or legacy `fastaModeller`) executable in `PATH`, then falls
-back to `python -m fastamodeller`. You can override the command with the
-`FASTAMODELLER_BIN` environment variable.
+back to `python -m fastamodeller`. You can override the command with
+`FASTAMODELLER_BIN`.
 
-### Compiled binary
-
-The Nuitka build includes the `fastamodeller` package and a small internal CLI
-launcher (`--fastamodeller`), so the executable stays self-contained. Rebuild
-with:
+### Install as a command
 
 ```bash
-python dev/deploy.py --config dev/deploy.json --verbose
+python -m pip install .
+seqmodeller
 ```
 
-## Quick start
+## Workflow
 
-1. Select the **molecule** (DNA, RNA or protein).
-2. Enter a **Base ID** and click **Add** to create a batch.
-3. Configure the sequence count and length range.
-4. Edit the batch **Composition** tab.
-5. Optionally add repeat patterns and inserts.
-6. Select one or more output files.
-7. Click **Generate**.
+1. Create a **Random sequences** or **Synthetic alignments** experiment.
+2. Edit parameters in the left editor.
+3. The app runs a **sampled live preview** automatically. The preview is marked
+   with a `Preview` badge and is not exportable.
+4. Press **Generate** (`Ctrl/Cmd+Enter`) for a full run.
+5. Explore **Overview**, **Charts & Stats**, **Sequences** and, for alignments,
+   **Alignments**.
+6. Edit again. Results are marked **out of date** until the next generation.
+7. Press **Export…** to write the final artifacts.
 
-The application validates the configuration with the GUI rules and with
-`fastamodeller validate` before starting the external process.
+The seed can stay random or be fixed. After a run, the resolved seed is shown in
+the toolbar and can be pinned for reproducible follow-up runs.
 
-## Configuration format
-
-SeqModeller reads and writes the `fastamodeller` JSON schema:
+## Random sequence configuration
 
 ```json
 {
     "molecule": "dna",
     "id_padding": 4,
     "seq_wrap": 70,
-    "seed": 12345,
+    "seed": false,
     "sequences": [
         {
             "base_id": "TEST",
             "generate": 10,
             "min_len": 500,
             "max_len": 1000,
-            "proportion": {
-                "A": 0.20,
-                "T": 0.25,
-                "C": 0.20,
-                "G": 0.35
-            },
+            "proportion": {"A": 0.20, "T": 0.25, "C": 0.20, "G": 0.35},
             "repeats": [
                 {
                     "likelihood": 0.5,
@@ -128,25 +115,92 @@ SeqModeller reads and writes the `fastamodeller` JSON schema:
 }
 ```
 
-Notes:
+## Synthetic alignment configuration
 
-- `proportion` values are relative weights; `fastamodeller` normalizes them.
-- `seq_wrap: false` or `0` disables line wrapping.
-- `seed: false` selects a random seed. The resolved seed is written to the
-  report and to the exported configuration.
-- Only one molecule can be used per configuration.
-- Old configurations without `molecule`, `seq_wrap` or `seed` are migrated
-  automatically when opened.
+```json
+{
+    "molecule": "dna",
+    "seed": 42,
+    "id_padding": 4,
+    "seq_wrap": 70,
+    "genome": {
+        "source": "generate",
+        "sequences": [
+            {
+                "base_id": "chr1",
+                "generate": 1,
+                "min_len": 100000,
+                "max_len": 100000,
+                "proportion": {"A": 0.25, "T": 0.25, "C": 0.25, "G": 0.25}
+            }
+        ]
+    },
+    "groups": [
+        {
+            "id": "G1",
+            "count": 5,
+            "region_len": {"min": 1000, "max": 2000},
+            "identity": 0.95,
+            "gap_rate": 0.02,
+            "indel_deletion_fraction": 0.5,
+            "gap_length": {"min": 1, "max": 10, "mean": 3},
+            "variable_positions": 0.01,
+            "proportion": {"A": 0.25, "T": 0.25, "C": 0.25, "G": 0.25}
+        }
+    ]
+}
+```
 
-## Output files
+For an existing genome/proteome, use:
 
-- **FASTA**: generated sequences.
-- **Report**: seed, composition, GC content, ambiguous fraction, insert
-  mutations/gaps and repeat counts.
-- **Config JSON**: normalized configuration, including the resolved seed.
+```json
+"genome": {"source": "fasta", "path": "genome.fa"}
+```
 
-Files are written atomically by the `fastamodeller` CLI and by the GUI config
-writer.
+A group can use a specific locus instead of a random region:
+
+```json
+"locus": {"contig": "chr1", "start": 1001, "end": 2000}
+```
+
+The app can inspect an existing FASTA and list its contigs through
+`fastamodeller catalog`.
+
+## Alignments tab
+
+For alignment experiments, the app writes one gapped FASTA per group and shows
+it in a real alignment viewer:
+
+- Reference row included by default.
+- Insertions appear as extra columns; deletions appear as `-`.
+- Mismatches are marked with a red underline in addition to color.
+- Compressed conservation overview with a draggable viewport.
+- Adjustable column width and “Go to position”.
+- Copy the current aligned FASTA to the clipboard.
+
+## Export
+
+The export sheet writes only what you select:
+
+- Random: sequence FASTA, report and configuration JSON.
+- Alignment: query FASTA, reference FASTA, report, aligned FASTA per group,
+  configuration JSON and optional stats CSV.
+
+The configuration always includes the resolved seed. Files are written with
+atomic writes where applicable.
+
+## Keyboard shortcuts
+
+| Action | Shortcut |
+|---|---|
+| New experiment | `Ctrl/Cmd+N` |
+| Open config | `Ctrl/Cmd+O` |
+| Save config | `Ctrl/Cmd+S` |
+| Save config as | `Ctrl/Cmd+Shift+S` |
+| Export | `Ctrl/Cmd+Shift+E` |
+| Generate | `Ctrl/Cmd+Enter` |
+| Validate | `Ctrl/Cmd+Shift+V` |
+| Toggle sidebar | `Ctrl/Cmd+0` |
 
 ## Architecture
 
@@ -154,29 +208,31 @@ writer.
 main.py                       # entry point
 seqmodeller/
   app.py                      # QApplication and internal CLI launcher
-  paths.py                    # resources, version, app data directory
   domain/
+    models.py                 # AppState, batches, references, groups
     molecules.py              # DNA/RNA/protein alphabets
-    models.py                 # AppState, batches, inserts, repeats
+    serialization.py          # random/alignment schemas and drafts
     validation.py             # pure validation rules
-    serialization.py          # JSON <-> state conversion and migration
+    results.py                # run results and report models
   services/
-    generator.py              # Generator protocol and DTOs
-    fastamodeller_cli.py      # subprocess adapter for the CLI
-    files.py                  # atomic writes and path helpers
-    session.py                # recent files and last directory
+    fastamodeller_cli.py      # subprocess adapter for fastamodeller 1.3+
+    run_service.py            # run orchestration
+    workspace.py              # temporary runs and reference cache
+    report_parser.py          # random and alignment report parsers
+    analytics.py              # streaming FASTA indexing and summaries
+    exporter.py               # export artifacts
+    session.py                # recent configs and last directory
   ui/
-    main_window.py            # presentation and wiring
-    models.py                 # Qt list/table models
-    widgets.py                # slider/spinbox sync, weight delegate
-    dialogs.py                # About and insert dialogs
-  resources/                  # .ui files, images, version and template
-tests/                        # domain, service and UI tests
+    main_window.py            # new experiment-oriented shell
+    editors.py                # batch, reference and group editors
+    results.py                # overview, charts, sequences, alignment viewer
+    charts.py                 # insight strip and QPainter charts
+    dialogs.py                # about, insert, export sheet
 ```
 
-The UI depends on the `Generator` protocol, not on `subprocess` or on the
-`fastamodeller` internals. The CLI is the only generation boundary, which keeps
-the presentation and engine responsibilities separate.
+The UI depends on the `RunService`, which uses the CLI as the only generation
+boundary. The domain layer is independent of Qt and can be tested without a
+display.
 
 ## Development
 
@@ -186,13 +242,8 @@ python -m ruff check seqmodeller tests main.py dev/update_version.py
 python -m mypy seqmodeller
 ```
 
-Version references are synchronized from
-`seqmodeller/resources/version.json`:
-
-```bash
-python dev/update_version.py
-```
+Version information is stored in `seqmodeller/resources/version.json`.
 
 ## License
 
-This project is licensed under the MIT License. See `LICENSE.txt`.
+MIT. See `LICENSE.txt`.

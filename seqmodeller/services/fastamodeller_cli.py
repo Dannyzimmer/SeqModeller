@@ -10,7 +10,9 @@ import shutil
 import subprocess
 import sys
 import threading
+from dataclasses import dataclass
 from importlib import metadata, util
+from pathlib import Path
 
 from ..errors import (
     GenerationCancelled,
@@ -23,6 +25,16 @@ from .files import atomic_write_json, atomic_write_text
 from .generator import GenerationOutcome, GenerationRequest
 
 _SEED_PATTERN = re.compile(r"^Seed:\s*(\d+)\s*$", re.MULTILINE)
+
+
+@dataclass(frozen=True)
+class AlignmentRunOutcome:
+    seed: int | None
+    queries_path: Path
+    report_path: Path
+    aligned_dir: Path
+    genome_path: Path | None
+    stderr: str = ""
 
 
 class FastamodellerCli:
@@ -44,10 +56,20 @@ class FastamodellerCli:
 
     def ensure_available(self) -> None:
         self._resolve_command()
-        if self.version() == "unknown":
+        version = self.version()
+        if version == "unknown":
             raise GeneratorUnavailable(
                 "The fastamodeller command line tool could not be executed.\n"
-                "Install it with: pip install fastamodeller==1.0.0"
+                "Install it with: pip install 'fastamodeller>=1.3.0'"
+            )
+        try:
+            parts = tuple(int(part) for part in version.split(".")[:2])
+        except ValueError:
+            parts = (0, 0)
+        if parts < (1, 3):
+            raise GeneratorUnavailable(
+                f"SeqModeller requires fastamodeller 1.3.0 or newer (found {version}).\n"
+                "Install it with: pip install 'fastamodeller>=1.3.0'"
             )
 
     def version(self) -> str:
@@ -133,6 +155,92 @@ class FastamodellerCli:
             config["seed"] = resolved_seed if resolved_seed is not None else False
             atomic_write_json(request.config_path, config)
         return GenerationOutcome(seed=resolved_seed, stderr=outcome.stderr)
+
+    def validate_alignments(self, config: dict) -> str:
+        try:
+            result = subprocess.run(
+                [*self._resolve_command(), "validate-alignments", "-"],
+                input=json.dumps(config),
+                capture_output=True,
+                text=True,
+                timeout=self._timeout,
+                check=False,
+            )
+        except OSError as exc:
+            raise GeneratorUnavailable(f"Could not run fastamodeller: {exc}") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise ValidationError("fastamodeller validation timed out") from exc
+        if result.returncode != 0:
+            raise ValidationError(self._error_text(result))
+        return (result.stdout or "").strip()
+
+    def catalog(self, genome_path: str | Path) -> dict:
+        try:
+            result = subprocess.run(
+                [*self._resolve_command(), "catalog", str(genome_path), "--json"],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+        except OSError as exc:
+            raise GeneratorUnavailable(f"Could not run fastamodeller: {exc}") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise ValidationError("fastamodeller catalog timed out") from exc
+        if result.returncode != 0:
+            raise ValidationError(self._error_text(result))
+        try:
+            payload = json.loads(result.stdout)
+        except json.JSONDecodeError as exc:
+            raise ValidationError(f"Invalid catalog output: {exc}") from exc
+        if not isinstance(payload, dict):
+            raise ValidationError("Invalid catalog output")
+        return payload
+
+    def generate_alignments(
+        self,
+        config: dict,
+        *,
+        workspace: Path,
+        genome_input: Path | None = None,
+        genome_output: Path | None = None,
+        seed: int | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> AlignmentRunOutcome:
+        workspace = Path(workspace)
+        queries_path = workspace / "queries.fasta"
+        report_path = workspace / "alignment_report.txt"
+        aligned_dir = workspace / "aligned"
+        workspace.mkdir(parents=True, exist_ok=True)
+        aligned_dir.mkdir(parents=True, exist_ok=True)
+
+        configured_seed = config.get("seed")
+        if seed is None and isinstance(configured_seed, int) and not isinstance(
+            configured_seed, bool
+        ):
+            seed = configured_seed
+
+        command = [*self._resolve_command(), "alignments", "-"]
+        command.extend(["--sequences-out", str(queries_path)])
+        command.extend(["--report", str(report_path)])
+        command.extend(["--aligned-dir", str(aligned_dir)])
+        if genome_input is not None:
+            command.extend(["--genome-input", str(genome_input)])
+        elif genome_output is not None:
+            command.extend(["--genome-out", str(genome_output)])
+        if seed is not None:
+            command.extend(["-s", str(seed)])
+
+        outcome = self._run_generation(command, config, cancel_event)
+        resolved_seed = self._extract_seed(outcome.stderr, seed)
+        return AlignmentRunOutcome(
+            seed=resolved_seed,
+            queries_path=queries_path,
+            report_path=report_path,
+            aligned_dir=aligned_dir,
+            genome_path=genome_output if genome_output is not None else None,
+            stderr=outcome.stderr,
+        )
 
     def _run_generation(
         self,
@@ -224,7 +332,7 @@ class FastamodellerCli:
 
         raise GeneratorUnavailable(
             "The fastamodeller command line tool was not found.\n"
-            "Install it with: pip install fastamodeller==1.0.0"
+            "Install it with: pip install fastamodeller==1.3.0"
         )
 
     @staticmethod

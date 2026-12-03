@@ -5,7 +5,15 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from .domain.models import AppState, GeneralSettings, InsertSpec, RepeatSpec, SequenceBatch
+from .domain.models import (
+    AlignmentGroup,
+    AppState,
+    GeneralSettings,
+    InsertSpec,
+    ReferenceSpec,
+    RepeatSpec,
+    SequenceBatch,
+)
 
 
 def _read_version() -> str:
@@ -23,9 +31,11 @@ def _read_version() -> str:
 __version__ = _read_version()
 
 __all__ = [
+    "AlignmentGroup",
     "AppState",
     "GeneralSettings",
     "InsertSpec",
+    "ReferenceSpec",
     "RepeatSpec",
     "SequenceBatch",
     "__version__",

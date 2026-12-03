@@ -1,0 +1,654 @@
+"""Editors for random batches, references and alignment groups."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from PyQt6.QtCore import pyqtSignal
+from PyQt6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QDoubleSpinBox,
+    QFileDialog,
+    QFormLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QInputDialog,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QSpinBox,
+    QStackedWidget,
+    QTableView,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ..domain.models import AlignmentGroup, InsertSpec, ReferenceSpec, RepeatSpec, SequenceBatch
+from ..domain.molecules import Molecule, get_molecule
+from .models import CompositionTableModel
+from .widgets import WeightDelegate
+
+
+class CompositionEditor(QWidget):
+    changed = pyqtSignal()
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._molecule = get_molecule("dna")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.model = CompositionTableModel()
+        self.view = QTableView()
+        self.view.setModel(self.model)
+        self.view.setItemDelegateForColumn(1, WeightDelegate(self.view))
+        self.view.verticalHeader().setVisible(False)
+        self.view.horizontalHeader().setStretchLastSection(True)
+        self.view.setMinimumHeight(130)
+        layout.addWidget(self.view)
+        buttons = QHBoxLayout()
+        self.add_button = QPushButton("Add symbol")
+        self.remove_button = QPushButton("Remove")
+        self.uniform_button = QPushButton("Uniform")
+        self.normalize_button = QPushButton("Normalize")
+        for button in (
+            self.add_button,
+            self.remove_button,
+            self.uniform_button,
+            self.normalize_button,
+        ):
+            buttons.addWidget(button)
+        layout.addLayout(buttons)
+        self.total = QLabel()
+        self.total.setObjectName("Muted")
+        layout.addWidget(self.total)
+        self.add_button.clicked.connect(self._add_symbol)
+        self.remove_button.clicked.connect(self._remove_symbol)
+        self.uniform_button.clicked.connect(self._uniform)
+        self.normalize_button.clicked.connect(self._normalize)
+        self.model.dataChanged.connect(self._on_model_changed)
+
+    def set_molecule(self, molecule: Molecule) -> None:
+        self._molecule = molecule
+
+    def set_composition(self, composition: dict[str, float], molecule: Molecule) -> None:
+        self._molecule = molecule
+        self.model.set_composition(composition, molecule.sorted_symbols())
+        self._update_total()
+
+    def composition(self) -> dict[str, float]:
+        return self.model.composition()
+
+    def _update_total(self) -> None:
+        self.total.setText(
+            f"Total weight: {self.model.sum_weights():.4f} (relative weights; the engine normalizes)"
+        )
+
+    def _on_model_changed(self, *_args) -> None:
+        self._update_total()
+        self.changed.emit()
+
+    def _add_symbol(self) -> None:
+        available = [
+            symbol
+            for symbol in self._molecule.sorted_symbols()
+            if not self.model.has_symbol(symbol)
+        ]
+        if not available:
+            return
+        symbol, accepted = QInputDialog.getItem(
+            self, "Add symbol", "Residue symbol:", available, 0, False
+        )
+        if accepted and symbol:
+            self.model.add_symbol(symbol)
+            self._on_model_changed()
+
+    def _remove_symbol(self) -> None:
+        row = self.view.currentIndex().row()
+        if row >= 0 and self.model.rowCount() > 1:
+            self.model.remove_row(row)
+            self._on_model_changed()
+
+    def _uniform(self) -> None:
+        self.model.set_uniform(list(self._molecule.canonical))
+        self._on_model_changed()
+
+    def _normalize(self) -> None:
+        if self.model.normalize():
+            self._on_model_changed()
+
+
+class RepeatTable(QWidget):
+    changed = pyqtSignal()
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._repeat: list[RepeatSpec] = []
+        self._loading = False
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.table = QTableWidget(0, 4)
+        self.table.setHorizontalHeaderLabels(
+            ["Pattern", "Likelihood", "Min reps", "Max reps"]
+        )
+        self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.verticalHeader().setVisible(False)
+        layout.addWidget(self.table)
+        buttons = QHBoxLayout()
+        self.add_button = QPushButton("Add repeat")
+        self.remove_button = QPushButton("Remove")
+        buttons.addWidget(self.add_button)
+        buttons.addWidget(self.remove_button)
+        buttons.addStretch(1)
+        layout.addLayout(buttons)
+        self.add_button.clicked.connect(self._add)
+        self.remove_button.clicked.connect(self._remove)
+        self.table.itemChanged.connect(self._table_changed)
+
+    def set_repeats(self, repeats: list[RepeatSpec]) -> None:
+        self._loading = True
+        self._repeat = repeats
+        self.table.setRowCount(len(repeats))
+        for row, repeat in enumerate(repeats):
+            self.table.setItem(row, 0, QTableWidgetItem(repeat.pattern))
+            self.table.setItem(row, 1, QTableWidgetItem(f"{repeat.likelihood:g}"))
+            self.table.setItem(row, 2, QTableWidgetItem(str(repeat.pattern_min_reps)))
+            self.table.setItem(row, 3, QTableWidgetItem(str(repeat.pattern_max_reps)))
+        self._loading = False
+
+    def _add(self) -> None:
+        self._repeat.append(RepeatSpec())
+        self.set_repeats(self._repeat)
+        self.changed.emit()
+
+    def _remove(self) -> None:
+        row = self.table.currentRow()
+        if 0 <= row < len(self._repeat):
+            del self._repeat[row]
+            self.set_repeats(self._repeat)
+            self.changed.emit()
+
+    def _table_changed(self, item: QTableWidgetItem) -> None:
+        if self._loading or not 0 <= item.row() < len(self._repeat):
+            return
+        repeat = self._repeat[item.row()]
+        try:
+            if item.column() == 0:
+                repeat.pattern = item.text()
+            elif item.column() == 1:
+                repeat.likelihood = float(item.text())
+            elif item.column() == 2:
+                repeat.pattern_min_reps = int(item.text())
+            elif item.column() == 3:
+                repeat.pattern_max_reps = int(item.text())
+        except ValueError:
+            return
+        self.changed.emit()
+
+
+class InsertTable(QWidget):
+    changed = pyqtSignal()
+
+    HEADERS = [
+        "Sequence",
+        "Total",
+        "Min split",
+        "Max split",
+        "Ave gap",
+        "Sd gap",
+        "Mutation rate",
+    ]
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._inserts: list[InsertSpec] = []
+        self._loading = False
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.table = QTableWidget(0, len(self.HEADERS))
+        self.table.setHorizontalHeaderLabels(self.HEADERS)
+        self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.verticalHeader().setVisible(False)
+        layout.addWidget(self.table)
+        buttons = QHBoxLayout()
+        self.add_button = QPushButton("Add insert")
+        self.remove_button = QPushButton("Remove")
+        buttons.addWidget(self.add_button)
+        buttons.addWidget(self.remove_button)
+        buttons.addStretch(1)
+        layout.addLayout(buttons)
+        self.add_button.clicked.connect(self._add)
+        self.remove_button.clicked.connect(self._remove)
+        self.table.itemChanged.connect(self._table_changed)
+
+    def set_inserts(self, inserts: list[InsertSpec]) -> None:
+        self._loading = True
+        self._inserts = inserts
+        self.table.setRowCount(len(inserts))
+        for row, insert in enumerate(inserts):
+            values = [
+                insert.sequence,
+                str(insert.total),
+                str(insert.min_split),
+                str(insert.max_split),
+                f"{insert.ave_gap:g}",
+                f"{insert.sd_gap:g}",
+                f"{insert.mutation_rate:g}",
+            ]
+            for column, value in enumerate(values):
+                self.table.setItem(row, column, QTableWidgetItem(value))
+        self._loading = False
+
+    def _add(self) -> None:
+        self._inserts.append(InsertSpec())
+        self.set_inserts(self._inserts)
+        self.changed.emit()
+
+    def _remove(self) -> None:
+        row = self.table.currentRow()
+        if 0 <= row < len(self._inserts):
+            del self._inserts[row]
+            self.set_inserts(self._inserts)
+            self.changed.emit()
+
+    def _table_changed(self, item: QTableWidgetItem) -> None:
+        if self._loading or not 0 <= item.row() < len(self._inserts):
+            return
+        insert = self._inserts[item.row()]
+        try:
+            if item.column() == 0:
+                insert.sequence = item.text()
+            elif item.column() == 1:
+                insert.total = int(item.text())
+            elif item.column() == 2:
+                insert.min_split = int(item.text())
+            elif item.column() == 3:
+                insert.max_split = int(item.text())
+            elif item.column() == 4:
+                insert.ave_gap = float(item.text())
+            elif item.column() == 5:
+                insert.sd_gap = float(item.text())
+            elif item.column() == 6:
+                insert.mutation_rate = float(item.text())
+        except ValueError:
+            return
+        self.changed.emit()
+
+
+class BatchEditor(QWidget):
+    changed = pyqtSignal()
+
+    def __init__(self, parent=None, *, show_repeats: bool = True) -> None:
+        super().__init__(parent)
+        self._batch: SequenceBatch | None = None
+        self._loading = False
+        layout = QVBoxLayout(self)
+        basic = QGroupBox("Sequence batch")
+        form = QFormLayout(basic)
+        self.base_id = QLineEdit()
+        self.base_id.setReadOnly(True)
+        self.base_id.setToolTip("Use Add in the sidebar to create a new batch ID")
+        self.generate = QSpinBox()
+        self.generate.setRange(0, 10_000_000)
+        self.min_len = QSpinBox()
+        self.max_len = QSpinBox()
+        for spin in (self.min_len, self.max_len):
+            spin.setRange(0, 10_000_000)
+        form.addRow("Base ID", self.base_id)
+        form.addRow("Sequences", self.generate)
+        form.addRow("Min length", self.min_len)
+        form.addRow("Max length", self.max_len)
+        layout.addWidget(basic)
+        composition_box = QGroupBox("Composition")
+        composition_layout = QVBoxLayout(composition_box)
+        self.composition = CompositionEditor()
+        composition_layout.addWidget(self.composition)
+        layout.addWidget(composition_box)
+        if show_repeats:
+            repeats_box = QGroupBox("Tandem repeats")
+            repeats_layout = QVBoxLayout(repeats_box)
+            self.repeats = RepeatTable()
+            repeats_layout.addWidget(self.repeats)
+            layout.addWidget(repeats_box)
+            inserts_box = QGroupBox("Inserts")
+            inserts_layout = QVBoxLayout(inserts_box)
+            self.inserts = InsertTable()
+            inserts_layout.addWidget(self.inserts)
+            layout.addWidget(inserts_box)
+        else:
+            self.repeats = None
+            self.inserts = None
+        self.base_id.textChanged.connect(self._save)
+        for spin in (self.generate, self.min_len, self.max_len):
+            spin.valueChanged.connect(self._save)
+        self.composition.changed.connect(self._save)
+        if self.repeats is not None:
+            self.repeats.changed.connect(self._save)
+        if self.inserts is not None:
+            self.inserts.changed.connect(self._save)
+
+    def set_batch(self, batch: SequenceBatch, molecule: Molecule) -> None:
+        self._loading = True
+        self._batch = batch
+        self.base_id.setText(batch.base_id)
+        self.generate.setValue(batch.generate)
+        self.min_len.setValue(batch.min_len)
+        self.max_len.setValue(batch.max_len)
+        self.composition.set_composition(batch.composition, molecule)
+        if self.repeats is not None:
+            self.repeats.set_repeats(batch.repeats)
+        if self.inserts is not None:
+            self.inserts.set_inserts(batch.inserts)
+        self._loading = False
+
+    def _save(self, *_args) -> None:
+        if self._loading or self._batch is None:
+            return
+        self._batch.base_id = self.base_id.text().strip()
+        self._batch.generate = self.generate.value()
+        self._batch.min_len = self.min_len.value()
+        self._batch.max_len = self.max_len.value()
+        self._batch.composition = self.composition.composition()
+        if self.repeats is not None:
+            self._batch.repeats = list(self.repeats._repeat)
+        if self.inserts is not None:
+            self._batch.inserts = list(self.inserts._inserts)
+        self.changed.emit()
+
+
+class ReferenceEditor(QWidget):
+    changed = pyqtSignal()
+    catalog_requested = pyqtSignal(str)
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._reference = ReferenceSpec()
+        self._molecule = get_molecule("dna")
+        self._loading = False
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        self.source = QComboBox()
+        self.source.addItem("Generate reference", "generate")
+        self.source.addItem("Use existing FASTA", "fasta")
+        form.addRow("Source", self.source)
+        self.path = QLineEdit()
+        self.browse = QPushButton("Browse…")
+        self.inspect = QPushButton("Inspect")
+        path_row = QHBoxLayout()
+        path_row.addWidget(self.path, 1)
+        path_row.addWidget(self.browse)
+        path_row.addWidget(self.inspect)
+        form.addRow("FASTA", path_row)
+        layout.addLayout(form)
+        self.stack = QStackedWidget()
+        generated = QWidget()
+        generated_layout = QVBoxLayout(generated)
+        batch_row = QHBoxLayout()
+        self.batch_combo = QComboBox()
+        self.add_batch = QPushButton("Add")
+        self.remove_batch = QPushButton("Remove")
+        batch_row.addWidget(QLabel("Reference batch"))
+        batch_row.addWidget(self.batch_combo, 1)
+        batch_row.addWidget(self.add_batch)
+        batch_row.addWidget(self.remove_batch)
+        generated_layout.addLayout(batch_row)
+        self.batch_editor = BatchEditor(show_repeats=False)
+        generated_layout.addWidget(self.batch_editor)
+        self.stack.addWidget(generated)
+        existing = QWidget()
+        existing_layout = QVBoxLayout(existing)
+        self.catalog_table = QTableWidget(0, 2)
+        self.catalog_table.setHorizontalHeaderLabels(["Contig", "Length"])
+        self.catalog_table.horizontalHeader().setStretchLastSection(True)
+        self.catalog_table.verticalHeader().setVisible(False)
+        existing_layout.addWidget(self.catalog_table)
+        self.stack.addWidget(existing)
+        layout.addWidget(self.stack)
+        self.source.currentIndexChanged.connect(self._source_changed)
+        self.path.editingFinished.connect(self._path_changed)
+        self.browse.clicked.connect(self._browse)
+        self.inspect.clicked.connect(self._inspect)
+        self.batch_combo.currentIndexChanged.connect(self._batch_changed)
+        self.add_batch.clicked.connect(self._add_batch)
+        self.remove_batch.clicked.connect(self._remove_batch)
+        self.batch_editor.changed.connect(self._batch_saved)
+
+    def set_reference(self, reference: ReferenceSpec, molecule: Molecule) -> None:
+        self._loading = True
+        self._reference = reference
+        self._molecule = molecule
+        index = self.source.findData(reference.source)
+        self.source.setCurrentIndex(max(0, index))
+        self.path.setText(reference.path)
+        self._refresh_batches()
+        self.stack.setCurrentIndex(0 if reference.source == "generate" else 1)
+        self._loading = False
+
+    def _refresh_batches(self) -> None:
+        self.batch_combo.blockSignals(True)
+        self.batch_combo.clear()
+        for base_id in self._reference.batches:
+            self.batch_combo.addItem(base_id)
+        self.batch_combo.blockSignals(False)
+        if self._reference.batches:
+            self.batch_combo.setCurrentIndex(0)
+            batch = self._reference.batches[next(iter(self._reference.batches))]
+            self.batch_editor.set_batch(batch, self._molecule)
+
+    def _source_changed(self) -> None:
+        if self._loading:
+            return
+        self._reference.source = str(self.source.currentData())
+        self.stack.setCurrentIndex(0 if self._reference.source == "generate" else 1)
+        self.changed.emit()
+
+    def _path_changed(self) -> None:
+        if self._loading:
+            return
+        self._reference.path = self.path.text().strip()
+        self.changed.emit()
+
+    def _browse(self) -> None:
+        path, _selected = QFileDialog.getOpenFileName(
+            self, "Select reference FASTA", self._reference.path or str(Path.home()),
+            "FASTA files (*.fasta *.fa *.fas);;All files (*)",
+        )
+        if path:
+            self.path.setText(path)
+            self._path_changed()
+            self._inspect()
+
+    def _inspect(self) -> None:
+        self.catalog_requested.emit(self.path.text().strip())
+
+    def set_catalog(self, payload: dict) -> None:
+        contigs = payload.get("contigs", [])
+        self.catalog_table.setRowCount(len(contigs))
+        for row, contig in enumerate(contigs):
+            self.catalog_table.setItem(row, 0, QTableWidgetItem(str(contig.get("name", ""))))
+            self.catalog_table.setItem(row, 1, QTableWidgetItem(str(contig.get("length", 0))))
+
+    def _batch_changed(self) -> None:
+        if self._loading:
+            return
+        base_id = self.batch_combo.currentText()
+        batch = self._reference.batches.get(base_id)
+        if batch is not None:
+            self.batch_editor.set_batch(batch, self._molecule)
+
+    def _batch_saved(self) -> None:
+        if self._loading:
+            return
+        # BatchEditor mutates the object already stored in reference.batches.
+        self.changed.emit()
+
+    def _add_batch(self) -> None:
+        name, accepted = QInputDialog.getText(self, "New reference batch", "Base ID:")
+        if accepted and name.strip():
+            base_id = name.strip()
+            if base_id not in self._reference.batches:
+                self._reference.batches[base_id] = SequenceBatch(
+                    base_id=base_id,
+                    composition=self._molecule.default_composition(),
+                )
+                self._refresh_batches()
+                self.changed.emit()
+
+    def _remove_batch(self) -> None:
+        base_id = self.batch_combo.currentText()
+        if base_id:
+            self._reference.batches.pop(base_id, None)
+            self._refresh_batches()
+            self.changed.emit()
+
+
+class GroupEditor(QWidget):
+    changed = pyqtSignal()
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._group: AlignmentGroup | None = None
+        self._molecule = get_molecule("dna")
+        self._loading = False
+        layout = QVBoxLayout(self)
+        basic = QGroupBox("Alignment group")
+        form = QFormLayout(basic)
+        self.group_id = QLineEdit()
+        self.group_id.setReadOnly(True)
+        self.group_id.setToolTip("Use Add in the sidebar to create a new group ID")
+        self.count = QSpinBox()
+        self.count.setRange(1, 1_000_000)
+        form.addRow("Group ID", self.group_id)
+        form.addRow("Sequences", self.count)
+        self.use_locus = QCheckBox("Use a specific locus")
+        form.addRow("", self.use_locus)
+        self.region_min = QSpinBox()
+        self.region_max = QSpinBox()
+        for spin in (self.region_min, self.region_max):
+            spin.setRange(1, 100_000_000)
+        form.addRow("Region min", self.region_min)
+        form.addRow("Region max", self.region_max)
+        self.contig = QComboBox()
+        self.contig.setEditable(True)
+        self.locus_start = QSpinBox()
+        self.locus_end = QSpinBox()
+        for spin in (self.locus_start, self.locus_end):
+            spin.setRange(1, 1_000_000_000)
+        form.addRow("Contig", self.contig)
+        form.addRow("Locus start", self.locus_start)
+        form.addRow("Locus end", self.locus_end)
+        self.identity = QDoubleSpinBox()
+        self.identity.setDecimals(4)
+        self.identity.setRange(0, 1)
+        self.identity.setSingleStep(0.01)
+        self.gap_rate = QDoubleSpinBox()
+        self.gap_rate.setDecimals(4)
+        self.gap_rate.setRange(0, 1)
+        self.gap_rate.setSingleStep(0.01)
+        self.deletion_fraction = QDoubleSpinBox()
+        self.deletion_fraction.setDecimals(4)
+        self.deletion_fraction.setRange(0, 1)
+        self.variable_positions = QDoubleSpinBox()
+        self.variable_positions.setDecimals(4)
+        self.variable_positions.setRange(0, 1)
+        form.addRow("Identity", self.identity)
+        form.addRow("Gap rate", self.gap_rate)
+        form.addRow("Deletion fraction", self.deletion_fraction)
+        form.addRow("Variable positions", self.variable_positions)
+        self.gap_min = QSpinBox()
+        self.gap_max = QSpinBox()
+        for spin in (self.gap_min, self.gap_max):
+            spin.setRange(1, 1_000_000)
+        self.gap_mean = QDoubleSpinBox()
+        self.gap_mean.setRange(1, 1_000_000)
+        form.addRow("Gap min", self.gap_min)
+        form.addRow("Gap max", self.gap_max)
+        form.addRow("Gap mean", self.gap_mean)
+        layout.addWidget(basic)
+        composition_box = QGroupBox("Group composition")
+        composition_layout = QVBoxLayout(composition_box)
+        self.composition = CompositionEditor()
+        composition_layout.addWidget(self.composition)
+        layout.addWidget(composition_box)
+        for widget in (
+            self.group_id,
+            self.count,
+            self.use_locus,
+            self.region_min,
+            self.region_max,
+            self.contig,
+            self.locus_start,
+            self.locus_end,
+            self.identity,
+            self.gap_rate,
+            self.deletion_fraction,
+            self.variable_positions,
+            self.gap_min,
+            self.gap_max,
+            self.gap_mean,
+        ):
+            if isinstance(widget, QLineEdit):
+                widget.textChanged.connect(self._save)
+            elif isinstance(widget, QCheckBox):
+                widget.toggled.connect(self._save)
+            elif isinstance(widget, QComboBox):
+                widget.currentTextChanged.connect(self._save)
+            else:
+                widget.valueChanged.connect(self._save)
+        self.composition.changed.connect(self._save)
+        self.use_locus.toggled.connect(self._locus_toggled)
+
+    def set_group(self, group: AlignmentGroup, molecule: Molecule, contigs: list[str] | None = None) -> None:
+        self._loading = True
+        self._group = group
+        self._molecule = molecule
+        self.group_id.setText(group.group_id)
+        self.count.setValue(group.count)
+        self.use_locus.setChecked(group.use_locus)
+        self.region_min.setValue(group.region_min)
+        self.region_max.setValue(group.region_max)
+        self.contig.clear()
+        self.contig.addItems(contigs or [])
+        self.contig.setCurrentText(group.locus_contig)
+        self.locus_start.setValue(group.locus_start)
+        self.locus_end.setValue(group.locus_end)
+        self.identity.setValue(group.identity)
+        self.gap_rate.setValue(group.gap_rate)
+        self.deletion_fraction.setValue(group.indel_deletion_fraction)
+        self.variable_positions.setValue(group.variable_positions)
+        self.gap_min.setValue(group.gap_min)
+        self.gap_max.setValue(group.gap_max)
+        self.gap_mean.setValue(group.gap_mean)
+        self.composition.set_composition(group.composition, molecule)
+        self._locus_toggled()
+        self._loading = False
+
+    def _locus_toggled(self) -> None:
+        locus = self.use_locus.isChecked()
+        for widget in (self.region_min, self.region_max):
+            widget.setEnabled(not locus)
+        for widget in (self.contig, self.locus_start, self.locus_end):
+            widget.setEnabled(locus)
+
+    def _save(self, *_args) -> None:
+        if self._loading or self._group is None:
+            return
+        self._group.group_id = self.group_id.text().strip()
+        self._group.count = self.count.value()
+        self._group.use_locus = self.use_locus.isChecked()
+        self._group.region_min = self.region_min.value()
+        self._group.region_max = self.region_max.value()
+        self._group.locus_contig = self.contig.currentText().strip()
+        self._group.locus_start = self.locus_start.value()
+        self._group.locus_end = self.locus_end.value()
+        self._group.identity = self.identity.value()
+        self._group.gap_rate = self.gap_rate.value()
+        self._group.indel_deletion_fraction = self.deletion_fraction.value()
+        self._group.variable_positions = self.variable_positions.value()
+        self._group.gap_min = self.gap_min.value()
+        self._group.gap_max = self.gap_max.value()
+        self._group.gap_mean = self.gap_mean.value()
+        self._group.composition = self.composition.composition()
+        self.changed.emit()

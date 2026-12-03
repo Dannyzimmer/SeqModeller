@@ -1,1072 +1,446 @@
-"""Main application window.
-
-This module contains presentation logic only.  Configuration rules live in
-``seqmodeller.domain`` and process execution lives in
-``seqmodeller.services``.
-"""
+"""Main application window for the experiment-oriented SeqModeller UI."""
 
 from __future__ import annotations
 
+import copy
+import random
 import threading
 from pathlib import Path
 
-from PyQt6 import uic
-from PyQt6.QtCore import QModelIndex, QObject, Qt, QThread, QUrl, pyqtSignal
-from PyQt6.QtGui import QAction, QDesktopServices, QIcon, QIntValidator, QKeySequence
+from PyQt6.QtCore import QObject, Qt, QThread, QTimer, QUrl, pyqtSignal
+from PyQt6.QtGui import QAction, QDesktopServices, QFont, QIcon, QIntValidator, QKeySequence
 from PyQt6.QtWidgets import (
-    QAbstractItemView,
+    QApplication,
+    QCheckBox,
     QComboBox,
     QFileDialog,
+    QFormLayout,
+    QFrame,
+    QGroupBox,
     QHBoxLayout,
     QInputDialog,
     QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QMainWindow,
     QMessageBox,
-    QProgressDialog,
+    QProgressBar,
     QPushButton,
-    QTableView,
+    QScrollArea,
+    QSizePolicy,
+    QSpinBox,
+    QSplitter,
+    QStackedWidget,
+    QToolBar,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
-from ..domain.models import AppState, InsertSpec, RepeatSpec, SequenceBatch
-from ..domain.molecules import MOLECULES, get_molecule
-from ..domain.serialization import config_to_state, state_to_config
-from ..domain.validation import (
-    ERROR,
-    WARNING,
-    ValidationIssue,
-    format_issues,
-    has_errors,
-    validate_output_paths,
-    validate_state,
+from ..domain.models import (
+    MODE_ALIGNMENT,
+    AppState,
 )
-from ..errors import (
-    ConfigFormatError,
-    GenerationCancelled,
-    GeneratorUnavailable,
-    OutputError,
-    SeqModellerError,
-    ValidationError,
+from ..domain.molecules import MOLECULES
+from ..domain.serialization import (
+    config_for_state,
+    config_to_state,
+    state_from_document,
+    state_to_document,
 )
-from ..paths import app_version, resource_path
-from ..services.files import atomic_write_json, default_output_names, read_json
-from ..services.generator import GenerationOutcome, GenerationRequest
+from ..domain.validation import format_issues, has_errors, validate_experiment
+from ..errors import ConfigFormatError, OutputError, SeqModellerError
+from ..paths import app_data_dir, app_version, resource_path
+from ..services.exporter import ExportService
+from ..services.files import atomic_write_json, read_json
+from ..services.run_service import RunService
 from ..services.session import RecentFile, SessionStore
-from .dialogs import AboutDialog, InsertSequenceDialog
-from .models import (
-    BatchListModel,
-    CompositionTableModel,
-    InsertTableModel,
-    RepeatTableModel,
-)
-from .widgets import (
-    WeightDelegate,
-    bind_slider_spinbox,
-    block_signals,
-    set_spin_value,
-)
+from .charts import InsightStrip
+from .dialogs import AboutDialog, ExportDialog
+from .editors import BatchEditor, GroupEditor, ReferenceEditor
+from .results import ResultsPanel
+from .widgets import block_signals
 
 
-class GenerationWorker(QObject):
+class RunWorker(QObject):
     finished = pyqtSignal(object)
     failed = pyqtSignal(str)
     cancelled = pyqtSignal()
 
     def __init__(
         self,
-        generator,
-        request: GenerationRequest,
+        service: RunService,
+        state: AppState,
+        sampled: bool,
+        preview_seed: int | None,
         cancel_event: threading.Event,
     ) -> None:
         super().__init__()
-        self._generator = generator
-        self._request = request
+        self._service = service
+        self._state = state
+        self._sampled = sampled
+        self._preview_seed = preview_seed
         self._cancel_event = cancel_event
 
     def run(self) -> None:
         try:
-            outcome = self._generator.generate(
-                self._request, cancel_event=self._cancel_event
+            result = self._service.run(
+                self._state,
+                sampled=self._sampled,
+                preview_seed=self._preview_seed,
+                cancel_event=self._cancel_event,
             )
-        except GenerationCancelled:
-            self.cancelled.emit()
-        except SeqModellerError as exc:
+        except Exception as exc:  # defensive process boundary
             self.failed.emit(str(exc))
-        except Exception as exc:  # pragma: no cover - defensive boundary
-            self.failed.emit(f"Unexpected generation error: {exc}")
         else:
-            self.finished.emit(outcome)
+            if self._cancel_event.is_set():
+                self.cancelled.emit()
+            else:
+                self.finished.emit(result)
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, generator, session: SessionStore, parent=None) -> None:
+    def __init__(
+        self,
+        service: RunService,
+        session: SessionStore,
+        parent=None,
+        draft_path: str | Path | None = None,
+    ) -> None:
         super().__init__(parent)
-        uic.loadUi(str(resource_path("app.ui")), self)
-        self._set_window_icon()
-
-        self.generator = generator
+        self.service = service
         self.session = session
-        self.state = AppState()
-
-        self._loading = False
+        self._draft_path_override = Path(draft_path) if draft_path is not None else None
+        self.state = self._load_draft() or self._new_random_state()
+        self.result = None
+        self._stale = True
         self._running = False
         self._thread: QThread | None = None
-        self._worker: GenerationWorker | None = None
+        self._worker: RunWorker | None = None
         self._cancel_event: threading.Event | None = None
-        self._progress: QProgressDialog | None = None
-        self._request: GenerationRequest | None = None
+        self._preview_seed = random.randrange(1, 2_000_000_000)
+        self._revision = 0
+        self._run_revision = 0
+        self._contigs: list[str] = []
+        self._catalog_path = ""
         self._recent_actions: list[QAction] = []
+        self._current_sidebar: tuple[str, str] | None = None
 
-        self.batch_model = BatchListModel(self.state)
-        self.insert_model = InsertTableModel()
-        self.repeat_model = RepeatTableModel()
-        self.composition_model = CompositionTableModel()
-
-        self._setup_dynamic_ui()
-        self._connect_signals()
-        self._apply_widget_ranges()
+        self._set_window_icon()
+        self._build_actions()
+        self._build_toolbar()
+        self._build_menus()
+        self._build_central()
+        self._connect_editors()
+        self._preview_timer = QTimer(self)
+        self._preview_timer.setSingleShot(True)
+        self._preview_timer.timeout.connect(self._auto_preview)
+        self._draft_timer = QTimer(self)
+        self._draft_timer.setSingleShot(True)
+        self._draft_timer.timeout.connect(self._save_draft)
         self._load_session()
-        self._refresh_from_state(select_first=True)
+        self._refresh_all()
         self._update_title()
-        self.statusbar.showMessage("Ready")
+        self.statusBar().showMessage("Ready")
+        if self.state.settings.auto_preview:
+            QTimer.singleShot(300, self._auto_preview)
 
     # ------------------------------------------------------------------
-    # UI construction
+    # Bootstrap
     # ------------------------------------------------------------------
     def _set_window_icon(self) -> None:
         icon_path = resource_path("images", "icon.ico")
         if icon_path.exists():
             self.setWindowIcon(QIcon(str(icon_path)))
 
-    def _setup_dynamic_ui(self) -> None:
-        self.sequence_list.setModel(self.batch_model)
-        self.sequence_list.setEditTriggers(
-            QAbstractItemView.EditTrigger.DoubleClicked
+    def _new_random_state(self) -> AppState:
+        state = AppState()
+        batch = state.new_batch("SEQ")
+        batch.generate = 10
+        batch.min_len = 500
+        batch.max_len = 1000
+        state.add_batch(batch)
+        return state
+
+    def _new_alignment_state(self) -> AppState:
+        state = AppState(mode=MODE_ALIGNMENT)
+        batch = state.new_batch("chr1")
+        batch.generate = 1
+        batch.min_len = 100_000
+        batch.max_len = 100_000
+        state.reference.batches[batch.base_id] = batch
+        group = state.new_group("G1")
+        group.count = 5
+        group.region_min = 1000
+        group.region_max = 2000
+        group.identity = 0.95
+        group.gap_rate = 0.02
+        group.gap_min = 1
+        group.gap_max = 10
+        group.gap_mean = 3.0
+        group.variable_positions = 0.01
+        state.add_group(group)
+        return state
+
+    def _build_actions(self) -> None:
+        self.action_new = QAction("New Experiment…", self)
+        self.action_new.setShortcut(QKeySequence.StandardKey.New)
+        self.action_open = QAction("Open Config…", self)
+        self.action_open.setShortcut(QKeySequence.StandardKey.Open)
+        self.action_save = QAction("Save Config", self)
+        self.action_save.setShortcut(QKeySequence.StandardKey.Save)
+        self.action_save_as = QAction("Save Config As…", self)
+        self.action_save_as.setShortcut(QKeySequence.StandardKey.SaveAs)
+        self.action_export = QAction("Export…", self)
+        self.action_export.setShortcut(QKeySequence("Ctrl+Shift+E"))
+        self.action_validate = QAction("Validate", self)
+        self.action_validate.setShortcut(QKeySequence("Ctrl+Shift+V"))
+        self.action_generate = QAction("Generate", self)
+        self.action_generate.setShortcut(QKeySequence("Ctrl+Return"))
+        self.action_cancel = QAction("Cancel Generation", self)
+        self.action_cancel.setShortcut(QKeySequence.StandardKey.Cancel)
+        self.action_pin_seed = QAction("Pin Last Seed", self)
+        self.action_about = QAction("About SeqModeller", self)
+        self.action_exit = QAction("Exit", self)
+        self.action_exit.setShortcut(QKeySequence.StandardKey.Quit)
+        self.action_toggle_sidebar = QAction("Show/Hide Sidebar", self)
+        self.action_toggle_sidebar.setShortcut(QKeySequence("Ctrl+0"))
+
+        self.action_new.triggered.connect(self._new_experiment)
+        self.action_open.triggered.connect(self._open_config)
+        self.action_save.triggered.connect(self._save_config)
+        self.action_save_as.triggered.connect(lambda: self._save_config(force_dialog=True))
+        self.action_export.triggered.connect(self._export)
+        self.action_validate.triggered.connect(self._validate)
+        self.action_generate.triggered.connect(self._generate)
+        self.action_cancel.triggered.connect(self._cancel_run)
+        self.action_pin_seed.triggered.connect(self._pin_seed)
+        self.action_about.triggered.connect(self._about)
+        self.action_exit.triggered.connect(self.close)
+        self.action_toggle_sidebar.triggered.connect(self._toggle_sidebar)
+
+    def _build_toolbar(self) -> None:
+        toolbar = QToolBar("Main", self)
+        toolbar.setMovable(False)
+        toolbar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        self.addToolBar(toolbar)
+        toolbar.addAction(self.action_new)
+        toolbar.addAction(self.action_open)
+        toolbar.addAction(self.action_save)
+        toolbar.addSeparator()
+
+        toolbar.addWidget(QLabel("  Seed "))
+        self.random_seed = QCheckBox("Random")
+        self.random_seed.setChecked(True)
+        self.random_seed.toggled.connect(self._seed_mode_changed)
+        toolbar.addWidget(self.random_seed)
+        self.seed_edit = QLineEdit()
+        self.seed_edit.setValidator(QIntValidator(0, 2_147_483_647, self))
+        self.seed_edit.setFixedWidth(130)
+        self.seed_edit.setEnabled(False)
+        self.seed_edit.editingFinished.connect(self._seed_value_changed)
+        toolbar.addWidget(self.seed_edit)
+        self.pin_button = QPushButton("Pin")
+        self.pin_button.setToolTip("Pin the last resolved seed")
+        self.pin_button.clicked.connect(self._pin_seed)
+        toolbar.addWidget(self.pin_button)
+        self.last_seed_label = QLabel("")
+        self.last_seed_label.setObjectName("Muted")
+        toolbar.addWidget(self.last_seed_label)
+        toolbar.addSeparator()
+
+        self.state_label = QLabel("Ready")
+        self.state_label.setMinimumWidth(150)
+        toolbar.addWidget(self.state_label)
+        spacer = QWidget()
+        spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        toolbar.addWidget(spacer)
+        toolbar.addAction(self.action_validate)
+        toolbar.addAction(self.action_cancel)
+        self.generate_button = QToolButton()
+        self.generate_button.setDefaultAction(self.action_generate)
+        self.generate_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        font = self.generate_button.font()
+        font.setWeight(QFont.Weight.DemiBold)
+        self.generate_button.setFont(font)
+        self.generate_button.setMinimumWidth(110)
+        toolbar.addWidget(self.generate_button)
+        toolbar.addAction(self.action_export)
+
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 0)
+        self.progress.setFixedWidth(90)
+        self.progress.setVisible(False)
+        toolbar.addWidget(self.progress)
+
+    def _build_menus(self) -> None:
+        menu = self.menuBar()
+        file_menu = menu.addMenu("File")
+        file_menu.addAction(self.action_new)
+        file_menu.addAction(self.action_open)
+        file_menu.addSeparator()
+        file_menu.addAction(self.action_save)
+        file_menu.addAction(self.action_save_as)
+        file_menu.addAction(self.action_export)
+        file_menu.addSeparator()
+        self.recent_menu = file_menu.addMenu("Recent Configs")
+        self.recent_menu.addAction("No recent configs").setEnabled(False)
+        file_menu.addSeparator()
+        file_menu.addAction(self.action_exit)
+
+        experiment_menu = menu.addMenu("Experiment")
+        experiment_menu.addAction(self.action_generate)
+        experiment_menu.addAction(self.action_cancel)
+        experiment_menu.addAction(self.action_validate)
+        experiment_menu.addSeparator()
+        experiment_menu.addAction(self.action_pin_seed)
+
+        view_menu = menu.addMenu("View")
+        view_menu.addAction(self.action_toggle_sidebar)
+
+        help_menu = menu.addMenu("Help")
+        help_menu.addAction(self.action_about)
+
+    def _build_central(self) -> None:
+        central = QWidget()
+        layout = QVBoxLayout(central)
+        layout.setContentsMargins(8, 4, 8, 8)
+        layout.setSpacing(6)
+        self.insight = InsightStrip()
+        layout.addWidget(self.insight)
+        self.stale_banner = QLabel(
+            "Parameters changed — Generate to refresh the results."
         )
+        self.stale_banner.setObjectName("Muted")
+        self.stale_banner.setVisible(False)
+        layout.addWidget(self.stale_banner)
 
-        for table, model in (
-            (self.table_inserts, self.insert_model),
-            (self.table_repeats, self.repeat_model),
-        ):
-            table.setModel(model)
-            table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-            table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-            table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-            table.horizontalHeader().setStretchLastSection(True)
-            table.verticalHeader().setVisible(False)
+        self.splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.sidebar_frame = self._build_sidebar()
+        editor_scroll = QScrollArea()
+        editor_scroll.setWidgetResizable(True)
+        editor_scroll.setMinimumWidth(360)
+        editor_scroll.setWidget(self._build_editor())
+        self.results = ResultsPanel()
+        self.results.setMinimumWidth(420)
+        self.splitter.addWidget(self.sidebar_frame)
+        self.splitter.addWidget(editor_scroll)
+        self.splitter.addWidget(self.results)
+        self.splitter.setSizes([230, 430, 720])
+        layout.addWidget(self.splitter, 1)
+        self.setCentralWidget(central)
 
-        # The old global proportion widgets are replaced by the per-batch
-        # composition tab.  Hiding them keeps the .ui file backwards
-        # compatible without duplicating the composition UI.
-        self.group_proportion.setVisible(False)
+    def _build_sidebar(self) -> QWidget:
+        frame = QFrame()
+        frame.setFrameShape(QFrame.Shape.StyledPanel)
+        frame.setMinimumWidth(190)
+        layout = QVBoxLayout(frame)
+        self.name_edit = QLineEdit()
+        self.name_edit.setPlaceholderText("Experiment name")
+        self.name_edit.editingFinished.connect(self._name_changed)
+        layout.addWidget(self.name_edit)
+        self.mode_label = QLabel()
+        self.mode_label.setObjectName("Muted")
+        layout.addWidget(self.mode_label)
+        layout.addWidget(QLabel("Structure"))
+        self.sidebar = QListWidget()
+        self.sidebar.currentItemChanged.connect(self._sidebar_changed)
+        layout.addWidget(self.sidebar, 1)
+        buttons = QHBoxLayout()
+        self.add_button = QPushButton("Add")
+        self.remove_button = QPushButton("Remove")
+        buttons.addWidget(self.add_button)
+        buttons.addWidget(self.remove_button)
+        layout.addLayout(buttons)
+        self.add_button.clicked.connect(self._add_item)
+        self.remove_button.clicked.connect(self._remove_item)
+        return frame
 
-        molecule_row = QHBoxLayout()
-        molecule_label = QLabel("Molecule")
+    def _build_editor(self) -> QWidget:
+        container = QWidget()
+        layout = QVBoxLayout(container)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
+        global_box = QGroupBox("Experiment")
+        form = QFormLayout(global_box)
         self.molecule_combo = QComboBox()
         for key, molecule in MOLECULES.items():
             self.molecule_combo.addItem(molecule.label, key)
-        molecule_row.addWidget(molecule_label)
-        molecule_row.addWidget(self.molecule_combo)
-        self.verticalLayout_10.insertLayout(0, molecule_row)
-
-        self.composition_tab = QWidget()
-        layout = QVBoxLayout(self.composition_tab)
-        self.composition_view = QTableView()
-        self.composition_view.setModel(self.composition_model)
-        self.composition_view.setSelectionBehavior(
-            QAbstractItemView.SelectionBehavior.SelectRows
+        self.id_padding = QSpinBox()
+        self.id_padding.setRange(0, 20)
+        self.seq_wrap = QSpinBox()
+        self.seq_wrap.setRange(0, 1_000_000)
+        self.seq_wrap.setSpecialValueText("No wrap")
+        self.auto_preview = QCheckBox("Live preview while editing")
+        form.addRow("Molecule", self.molecule_combo)
+        form.addRow("ID padding", self.id_padding)
+        form.addRow("Sequence wrap", self.seq_wrap)
+        form.addRow("", self.auto_preview)
+        layout.addWidget(global_box)
+        self.editor_stack = QStackedWidget()
+        self.batch_editor = BatchEditor()
+        self.reference_editor = ReferenceEditor()
+        self.group_editor = GroupEditor()
+        self.empty_editor = QLabel(
+            "Select an item in the sidebar, or use Add to create one."
         )
-        self.composition_view.setSelectionMode(
-            QAbstractItemView.SelectionMode.SingleSelection
-        )
-        self.composition_view.setItemDelegateForColumn(
-            1, WeightDelegate(self.composition_view)
-        )
-        self.composition_view.horizontalHeader().setStretchLastSection(True)
-        self.composition_view.verticalHeader().setVisible(False)
-        layout.addWidget(self.composition_view)
+        self.empty_editor.setWordWrap(True)
+        self.empty_editor.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.editor_stack.addWidget(self.empty_editor)
+        self.editor_stack.addWidget(self.batch_editor)
+        self.editor_stack.addWidget(self.reference_editor)
+        self.editor_stack.addWidget(self.group_editor)
+        layout.addWidget(self.editor_stack, 1)
+        self.molecule_combo.currentIndexChanged.connect(self._global_changed)
+        self.id_padding.valueChanged.connect(self._global_changed)
+        self.seq_wrap.valueChanged.connect(self._global_changed)
+        self.auto_preview.toggled.connect(self._global_changed)
+        return container
 
-        buttons = QHBoxLayout()
-        self.btn_add_symbol = QPushButton("Add symbol")
-        self.btn_remove_symbol = QPushButton("Remove")
-        self.btn_uniform_composition = QPushButton("Uniform")
-        self.btn_normalize_composition = QPushButton("Normalize")
-        for button in (
-            self.btn_add_symbol,
-            self.btn_remove_symbol,
-            self.btn_uniform_composition,
-            self.btn_normalize_composition,
-        ):
-            buttons.addWidget(button)
-        layout.addLayout(buttons)
-        self.composition_sum_label = QLabel("Total weight: 0")
-        layout.addWidget(self.composition_sum_label)
-        self.tabWidget.addTab(self.composition_tab, "Composition")
-
-        self._create_actions()
-
-    def _create_actions(self) -> None:
-        self.actionNew = QAction("New configuration", self)
-        self.actionNew.setShortcut(QKeySequence.StandardKey.New)
-        self.actionSave_config = QAction("Save config...", self)
-        self.actionSave_config.setShortcut(QKeySequence.StandardKey.Save)
-        self.actionSave_config_as = QAction("Save config as...", self)
-        self.actionSave_config_as.setShortcut(QKeySequence.StandardKey.SaveAs)
-        self.actionValidate = QAction("Validate configuration", self)
-        self.actionValidate.setShortcut(QKeySequence("Ctrl+Shift+V"))
-        self.actionExit = QAction("Exit", self)
-        self.actionExit.setShortcut(QKeySequence.StandardKey.Quit)
-
-        before = self.actionImport_config
-        self.menuFile.insertAction(before, self.actionNew)
-        self.menuFile.insertAction(before, self.actionSave_config)
-        self.menuFile.insertAction(before, self.actionSave_config_as)
-        self.menuFile.insertAction(before, self.actionValidate)
-        self.menuFile.insertSeparator(before)
-        self.menuFile.addSeparator()
-        self.menuFile.addAction(self.actionExit)
-        self.actionImport_config.setText("Open config...")
-
-    def _apply_widget_ranges(self) -> None:
-        self.spinBox_id_padding.setRange(0, 20)
-        self.spinBox_seq_wrap.setRange(0, 1_000_000)
-        self.spinBox_seq_wrap.setSpecialValueText("No wrap")
-        self.lineEdit_seed.setValidator(QIntValidator(0, 2_147_483_647, self))
-
-        for spinbox in (
-            self.spinBox_generate,
-            self.spinBox_max_len,
-            self.spinBox_min_len,
-            self.spinBox_insert_total,
-            self.spinBox_insert_max_split,
-            self.spinBox_insert_min_split,
-            self.spinBox_insert_ave_gap,
-            self.spinBox_insert_sd_gap,
-            self.spinBox_max_reps,
-            self.spinBox_min_reps,
-        ):
-            spinbox.setMaximum(1_000_000)
-        self.spinBox_generate.setMinimum(0)
-        self.horizontalSlider_generate.setMinimum(0)
-        self.doubleSpinBox_insert_mut_rate.setDecimals(4)
-        self.doubleSpinBox_insert_mut_rate.setMaximum(0.9999)
-        self.doubleSpinBox_likelihood.setMaximum(1.0)
-
-        for slider, spinbox in (
-            (self.horizontalSlider_generate, self.spinBox_generate),
-            (self.horizontalSlider_max_len, self.spinBox_max_len),
-            (self.horizontalSlider_min_len, self.spinBox_min_len),
-            (self.horizontalSlider_insert_max_split, self.spinBox_insert_max_split),
-            (self.horizontalSlider_insert_min_split, self.spinBox_insert_min_split),
-            (self.horizontalSlider_insert_min_split_2, self.spinBox_insert_ave_gap),
-            (self.horizontalSlider_insert_min_split_3, self.spinBox_insert_sd_gap),
-            (self.horizontalSlider_max_reps, self.spinBox_max_reps),
-            (self.horizontalSlider_min_reps, self.spinBox_min_reps),
-        ):
-            bind_slider_spinbox(slider, spinbox)
-
-        self._set_composition_tab_enabled(False)
-
-    def _connect_signals(self) -> None:
-        self.btn_new_seq.clicked.connect(self._add_batch)
-        self.btn_rm_seq.clicked.connect(self._remove_batch)
-        self.btn_generate.clicked.connect(self._generate)
-        self.lineEdit_base_id.returnPressed.connect(self._add_batch)
-        self.lineEdit_base_id.textChanged.connect(self._update_new_batch_button)
-
-        self.sequence_list.selectionModel().selectionChanged.connect(
-            self._on_batch_selected
-        )
-        self.batch_model.rename_failed.connect(self._show_warning)
-        self.batch_model.changed.connect(self._mark_dirty)
-
-        self.molecule_combo.currentIndexChanged.connect(self._on_molecule_changed)
-        self.group_seed.toggled.connect(self._save_settings)
-        self.lineEdit_seed.textChanged.connect(self._save_settings)
-        self.spinBox_id_padding.valueChanged.connect(self._save_settings)
-        self.spinBox_seq_wrap.valueChanged.connect(self._save_settings)
-
-        self.spinBox_generate.valueChanged.connect(self._save_random)
-        self.spinBox_max_len.valueChanged.connect(self._on_max_len_changed)
-        self.spinBox_min_len.valueChanged.connect(self._on_min_len_changed)
-
-        self.composition_model.dataChanged.connect(self._on_composition_changed)
-        self.btn_add_symbol.clicked.connect(self._add_composition_symbol)
-        self.btn_remove_symbol.clicked.connect(self._remove_composition_symbol)
-        self.btn_uniform_composition.clicked.connect(self._uniform_composition)
-        self.btn_normalize_composition.clicked.connect(self._normalize_composition)
-
-        self.table_inserts.selectionModel().selectionChanged.connect(
-            self._on_insert_selected
-        )
-        self.table_repeats.selectionModel().selectionChanged.connect(
-            self._on_repeat_selected
-        )
-        self.btn_new_insert.clicked.connect(self._add_insert)
-        self.btn_rm_insert.clicked.connect(self._remove_insert)
-        self.btn_new_repeat.clicked.connect(self._add_repeat)
-        self.btn_rm_repeat.clicked.connect(self._remove_repeat)
-        self.btn_insert_open_sequence.clicked.connect(self._open_insert_dialog)
-
-        self.lineEdit_insert_seq.textChanged.connect(self._on_insert_sequence_changed)
-        self.spinBox_insert_total.valueChanged.connect(self._save_insert)
-        self.spinBox_insert_min_split.valueChanged.connect(self._on_min_split_changed)
-        self.spinBox_insert_max_split.valueChanged.connect(self._on_max_split_changed)
-        self.spinBox_insert_ave_gap.valueChanged.connect(self._save_insert)
-        self.spinBox_insert_sd_gap.valueChanged.connect(self._save_insert)
-        self.doubleSpinBox_insert_mut_rate.valueChanged.connect(self._save_insert)
-
-        self.lineEdit_pattern.textChanged.connect(self._save_repeat)
-        self.doubleSpinBox_likelihood.valueChanged.connect(self._save_repeat)
-        self.spinBox_max_reps.valueChanged.connect(self._on_max_reps_changed)
-        self.spinBox_min_reps.valueChanged.connect(self._on_min_reps_changed)
-
-        self.pushButton_report.clicked.connect(
-            lambda: self._select_output_file("report", "Text files (*.txt);;All files (*)")
-        )
-        self.pushButton_config_json.clicked.connect(
-            lambda: self._select_output_file("config", "JSON files (*.json);;All files (*)")
-        )
-        self.pushButton_fasta.clicked.connect(
-            lambda: self._select_output_file(
-                "fasta", "FASTA files (*.fasta *.fa *.fas);;All files (*)"
-            )
-        )
-        for line_edit in (
-            self.lineEdit_report,
-            self.lineEdit_config_json,
-            self.lineEdit_fasta,
-        ):
-            line_edit.editingFinished.connect(self._on_output_paths_changed)
-
-        self.actionAbout.triggered.connect(self._show_about)
-        self.actionImport_config.triggered.connect(self._import_config)
-        self.actionRemove_recent_files.triggered.connect(self._clear_recent_files)
-        self.actionNew.triggered.connect(self._new_config)
-        self.actionSave_config.triggered.connect(self._save_config)
-        self.actionSave_config_as.triggered.connect(lambda: self._save_config(force_dialog=True))
-        self.actionValidate.triggered.connect(self._validate_configuration)
-        self.actionExit.triggered.connect(self.close)
+    def _connect_editors(self) -> None:
+        self.batch_editor.changed.connect(self._on_editor_changed)
+        self.reference_editor.changed.connect(self._on_editor_changed)
+        self.reference_editor.catalog_requested.connect(self._catalog_reference)
+        self.group_editor.changed.connect(self._on_editor_changed)
 
     # ------------------------------------------------------------------
-    # State <-> widgets
+    # Draft and session
     # ------------------------------------------------------------------
-    def _refresh_from_state(self, select_first: bool = False) -> None:
-        self._loading = True
-        try:
-            self.batch_model.set_state(self.state)
-            self._set_settings_widgets()
-            if select_first and self.state.batches:
-                self.sequence_list.setCurrentIndex(self.batch_model.index(0))
-            elif not self.state.batches:
-                self.sequence_list.clearSelection()
-                self._on_batch_selected()
-            else:
-                self._on_batch_selected()
-        finally:
-            self._loading = False
-        self._update_actions()
-        self._update_title()
+    def _draft_path(self) -> Path:
+        return self._draft_path_override or app_data_dir() / "draft.json"
 
-    def _set_settings_widgets(self) -> None:
-        settings = self.state.settings
-        with block_signals(
-            self.molecule_combo,
-            self.spinBox_id_padding,
-            self.spinBox_seq_wrap,
-            self.group_seed,
-            self.lineEdit_seed,
-        ):
-            index = self.molecule_combo.findData(settings.molecule)
-            self.molecule_combo.setCurrentIndex(max(0, index))
-            self.spinBox_id_padding.setValue(settings.id_padding)
-            self.spinBox_seq_wrap.setValue(settings.seq_wrap or 0)
-            self.group_seed.setChecked(settings.seed is not None)
-            self.lineEdit_seed.setText(
-                "" if settings.seed is None else str(settings.seed)
-            )
-
-    def _current_batch(self) -> SequenceBatch | None:
-        index = self.sequence_list.currentIndex()
-        if not index.isValid():
+    def _load_draft(self) -> AppState | None:
+        path = self._draft_path()
+        if not path.exists():
             return None
-        base_id = self.batch_model.base_id_at(index.row())
-        if base_id is None:
-            return None
-        return self.state.batches.get(base_id)
-
-    def _on_batch_selected(self, *_args) -> None:
-        batch = self._current_batch()
-        if batch is None:
-            self.group_configuration.setEnabled(False)
-            self._set_composition_tab_enabled(False)
-            self._clear_batch_editor()
-        else:
-            self.group_configuration.setEnabled(True)
-            self._set_composition_tab_enabled(True)
-            self._load_batch(batch)
-
-    def _load_batch(self, batch: SequenceBatch) -> None:
-        previous_loading = self._loading
-        self._loading = True
         try:
-            molecule = self.state.settings.molecule_info
-            set_spin_value(self.spinBox_generate, batch.generate)
-            set_spin_value(self.spinBox_max_len, batch.max_len)
-            set_spin_value(self.spinBox_min_len, batch.min_len)
-            for slider, spinbox in (
-                (self.horizontalSlider_generate, self.spinBox_generate),
-                (self.horizontalSlider_max_len, self.spinBox_max_len),
-                (self.horizontalSlider_min_len, self.spinBox_min_len),
+            state, _issues = state_from_document(read_json(path))
+            if (
+                state.is_alignment
+                and state.reference.source == "fasta"
+                and state.reference.path
+                and not Path(state.reference.path).expanduser().is_absolute()
             ):
-                with block_signals(slider):
-                    slider.setMaximum(max(slider.maximum(), spinbox.value()))
-                    slider.setValue(spinbox.value())
-
-            self.composition_model.set_composition(
-                batch.composition, molecule.sorted_symbols()
-            )
-            self.insert_model.set_rows(batch.inserts)
-            self.repeat_model.set_rows(batch.repeats)
-            self.table_inserts.clearSelection()
-            self.table_inserts.setCurrentIndex(QModelIndex())
-            self.table_repeats.clearSelection()
-            self.table_repeats.setCurrentIndex(QModelIndex())
-            self.group_insert_edit.setEnabled(False)
-            self.group_repeat_edit.setEnabled(False)
-            self._update_composition_sum()
-        finally:
-            self._loading = previous_loading
-
-    def _clear_batch_editor(self) -> None:
-        previous_loading = self._loading
-        self._loading = True
-        try:
-            for spinbox, slider, value in (
-                (self.spinBox_generate, self.horizontalSlider_generate, 0),
-                (self.spinBox_max_len, self.horizontalSlider_max_len, 1000),
-                (self.spinBox_min_len, self.horizontalSlider_min_len, 500),
-            ):
-                set_spin_value(spinbox, value)
-                with block_signals(slider):
-                    slider.setMaximum(max(slider.maximum(), value))
-                    slider.setValue(value)
-            self.composition_model.set_composition({}, [])
-            self.insert_model.set_rows([])
-            self.repeat_model.set_rows([])
-            self.group_insert_edit.setEnabled(False)
-            self.group_repeat_edit.setEnabled(False)
-            self._update_composition_sum()
-        finally:
-            self._loading = previous_loading
-
-    def _set_composition_tab_enabled(self, enabled: bool) -> None:
-        index = self.tabWidget.indexOf(self.composition_tab)
-        if index >= 0:
-            self.tabWidget.setTabEnabled(index, enabled)
-
-    def _update_new_batch_button(self) -> None:
-        self.btn_new_seq.setEnabled(bool(self.lineEdit_base_id.text().strip()))
-
-    # ------------------------------------------------------------------
-    # Settings
-    # ------------------------------------------------------------------
-    def _save_settings(self, *_args) -> None:
-        if self._loading:
-            return
-        settings = self.state.settings
-        settings.molecule = str(self.molecule_combo.currentData() or "dna")
-        settings.id_padding = self.spinBox_id_padding.value()
-        settings.seq_wrap = self.spinBox_seq_wrap.value() or None
-        seed_text = self.lineEdit_seed.text().strip()
-        if self.group_seed.isChecked() and seed_text:
-            try:
-                settings.seed = int(seed_text)
-            except ValueError:
-                settings.seed = None
-        else:
-            settings.seed = None
-        self._mark_dirty()
-
-    def _on_molecule_changed(self, *_args) -> None:
-        if self._loading:
-            return
-        new_key = str(self.molecule_combo.currentData() or "dna")
-        old_key = self.state.settings.molecule
-        if new_key == old_key:
-            return
-        molecule = get_molecule(new_key)
-        if self.state.batches:
-            reply = QMessageBox.question(
-                self,
-                "Change molecule",
-                "Changing the molecule resets every batch composition to a "
-                "uniform distribution. Continue?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No,
-            )
-            if reply != QMessageBox.StandardButton.Yes:
-                with block_signals(self.molecule_combo):
-                    index = self.molecule_combo.findData(old_key)
-                    self.molecule_combo.setCurrentIndex(max(0, index))
-                return
-
-        self.state.settings.molecule = new_key
-        invalid_sequences: list[str] = []
-        for current in self.state.batches.values():
-            current.composition = molecule.default_composition()
-            for repeat in current.repeats:
-                if molecule.invalid_symbols(repeat.pattern):
-                    invalid_sequences.append(f"{current.base_id}: repeat pattern")
-            for insert in current.inserts:
-                if molecule.invalid_symbols(insert.sequence):
-                    invalid_sequences.append(f"{current.base_id}: insert sequence")
-        selected = self._current_batch()
-        if selected is not None:
-            self.composition_model.set_composition(
-                selected.composition, molecule.sorted_symbols()
-            )
-            self._update_composition_sum()
-        self._mark_dirty()
-        if invalid_sequences:
-            self._show_warning(
-                "Some sequences are not valid for the new molecule and will "
-                "need to be fixed before generation:\n"
-                + "\n".join(invalid_sequences[:10])
-            )
-
-    # ------------------------------------------------------------------
-    # Batches
-    # ------------------------------------------------------------------
-    def _add_batch(self) -> None:
-        base_id = self.lineEdit_base_id.text().strip()
-        if not base_id:
-            self._show_warning("Please enter a Base ID")
-            return
-        if any(char.isspace() for char in base_id):
-            self._show_warning("Base ID cannot contain whitespace")
-            return
-        if base_id in self.state.batches:
-            self._show_warning(f"Base ID '{base_id}' already exists")
-            return
-        batch = self.state.new_batch(base_id)
-        self.batch_model.add_batch(batch)
-        self.lineEdit_base_id.clear()
-        row = self.batch_model.row_for(base_id)
-        if row >= 0:
-            self.sequence_list.setCurrentIndex(self.batch_model.index(row))
-        self._mark_dirty()
-
-    def _remove_batch(self) -> None:
-        index = self.sequence_list.currentIndex()
-        if not index.isValid():
-            return
-        base_id = self.batch_model.base_id_at(index.row())
-        if base_id is None:
-            return
-        reply = QMessageBox.question(
-            self,
-            "Remove batch",
-            f"Remove sequence batch '{base_id}'?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if reply != QMessageBox.StandardButton.Yes:
-            return
-        self.batch_model.remove_row(index.row())
-        self._mark_dirty()
-
-    def _save_random(self, *_args) -> None:
-        if self._loading:
-            return
-        batch = self._current_batch()
-        if batch is None:
-            return
-        batch.generate = self.spinBox_generate.value()
-        batch.max_len = self.spinBox_max_len.value()
-        batch.min_len = self.spinBox_min_len.value()
-        self._mark_dirty()
-
-    def _on_max_len_changed(self, value: int) -> None:
-        if self._loading:
-            return
-        if value < self.spinBox_min_len.value():
-            set_spin_value(self.spinBox_min_len, value)
-        self._save_random()
-
-    def _on_min_len_changed(self, value: int) -> None:
-        if self._loading:
-            return
-        if value > self.spinBox_max_len.value():
-            set_spin_value(self.spinBox_max_len, value)
-        self._save_random()
-
-    # ------------------------------------------------------------------
-    # Composition
-    # ------------------------------------------------------------------
-    def _update_composition_sum(self) -> None:
-        self.composition_sum_label.setText(
-            f"Total weight: {self.composition_model.sum_weights():.4f} "
-            "(relative weights; fastamodeller normalizes them)"
-        )
-
-    def _on_composition_changed(self, *_args) -> None:
-        if self._loading:
-            return
-        batch = self._current_batch()
-        if batch is None:
-            return
-        batch.composition = self.composition_model.composition()
-        self._update_composition_sum()
-        self._mark_dirty()
-
-    def _add_composition_symbol(self) -> None:
-        batch = self._current_batch()
-        if batch is None:
-            return
-        molecule = self.state.settings.molecule_info
-        available = [
-            symbol
-            for symbol in molecule.sorted_symbols()
-            if not self.composition_model.has_symbol(symbol)
-        ]
-        if not available:
-            self._show_warning("All symbols of this alphabet are already present")
-            return
-        symbol, accepted = QInputDialog.getItem(
-            self, "Add symbol", "Residue symbol:", available, 0, False
-        )
-        if accepted and symbol:
-            self.composition_model.add_symbol(symbol)
-            self._on_composition_changed()
-
-    def _remove_composition_symbol(self) -> None:
-        index = self.composition_view.currentIndex()
-        if not index.isValid():
-            return
-        if self.composition_model.rowCount() <= 1:
-            self._show_warning("At least one symbol is required")
-            return
-        self.composition_model.remove_row(index.row())
-        self._on_composition_changed()
-
-    def _uniform_composition(self) -> None:
-        batch = self._current_batch()
-        if batch is None:
-            return
-        molecule = self.state.settings.molecule_info
-        self.composition_model.set_uniform(list(molecule.canonical))
-        self._on_composition_changed()
-
-    def _normalize_composition(self) -> None:
-        if self.composition_model.normalize():
-            self._on_composition_changed()
-
-    # ------------------------------------------------------------------
-    # Inserts
-    # ------------------------------------------------------------------
-    def _current_insert(self) -> InsertSpec | None:
-        row = self.table_inserts.currentIndex().row()
-        return self.insert_model.item_at(row)
-
-    def _on_insert_selected(self, *_args) -> None:
-        insert = self._current_insert()
-        if insert is None:
-            self.group_insert_edit.setEnabled(False)
-            return
-        self.group_insert_edit.setEnabled(True)
-        previous_loading = self._loading
-        self._loading = True
-        try:
-            with block_signals(
-                self.lineEdit_insert_seq,
-                self.spinBox_insert_total,
-                self.spinBox_insert_max_split,
-                self.spinBox_insert_min_split,
-                self.spinBox_insert_ave_gap,
-                self.spinBox_insert_sd_gap,
-                self.doubleSpinBox_insert_mut_rate,
-            ):
-                self.lineEdit_insert_seq.setText(insert.sequence)
-                self.spinBox_insert_total.setValue(insert.total)
-                self.spinBox_insert_max_split.setValue(insert.max_split)
-                self.spinBox_insert_min_split.setValue(insert.min_split)
-                self.spinBox_insert_ave_gap.setValue(round(insert.ave_gap))
-                self.spinBox_insert_sd_gap.setValue(round(insert.sd_gap))
-                self.doubleSpinBox_insert_mut_rate.setValue(insert.mutation_rate)
-            self._update_insert_split_limits(insert)
-        finally:
-            self._loading = previous_loading
-
-    def _on_insert_sequence_changed(self, *_args) -> None:
-        if self._loading:
-            return
-        insert = self._current_insert()
-        if insert is None:
-            return
-        insert.sequence = self.lineEdit_insert_seq.text()
-        self._update_insert_split_limits(insert)
-        self._save_insert()
-
-    def _update_insert_split_limits(self, insert: InsertSpec) -> None:
-        molecule = self.state.settings.molecule_info
-        sequence = molecule.normalize_sequence(insert.sequence)
-        maximum = max(0, len(sequence) - 2)
-        with block_signals(
-            self.spinBox_insert_max_split,
-            self.spinBox_insert_min_split,
-            self.horizontalSlider_insert_max_split,
-            self.horizontalSlider_insert_min_split,
-        ):
-            for widget in (
-                self.spinBox_insert_max_split,
-                self.spinBox_insert_min_split,
-            ):
-                widget.setMaximum(maximum)
-            for slider in (
-                self.horizontalSlider_insert_max_split,
-                self.horizontalSlider_insert_min_split,
-            ):
-                slider.setMaximum(max(maximum, 0))
-            if self.spinBox_insert_min_split.value() > maximum:
-                self.spinBox_insert_min_split.setValue(maximum)
-            if self.spinBox_insert_max_split.value() < self.spinBox_insert_min_split.value():
-                self.spinBox_insert_max_split.setValue(
-                    self.spinBox_insert_min_split.value()
+                state.reference.path = str(
+                    (path.parent / state.reference.path).expanduser().resolve()
                 )
-        insert.min_split = self.spinBox_insert_min_split.value()
-        insert.max_split = self.spinBox_insert_max_split.value()
-        self.insert_model.update_row(self.table_inserts.currentIndex().row())
-
-    def _save_insert(self, *_args) -> None:
-        if self._loading:
-            return
-        insert = self._current_insert()
-        if insert is None:
-            return
-        insert.sequence = self.lineEdit_insert_seq.text()
-        insert.total = self.spinBox_insert_total.value()
-        insert.min_split = self.spinBox_insert_min_split.value()
-        insert.max_split = self.spinBox_insert_max_split.value()
-        insert.ave_gap = float(self.spinBox_insert_ave_gap.value())
-        insert.sd_gap = float(self.spinBox_insert_sd_gap.value())
-        insert.mutation_rate = self.doubleSpinBox_insert_mut_rate.value()
-        self.insert_model.update_row(self.table_inserts.currentIndex().row())
-        self._mark_dirty()
-
-    def _on_min_split_changed(self, value: int) -> None:
-        if self._loading:
-            return
-        if value > self.spinBox_insert_max_split.value():
-            set_spin_value(self.spinBox_insert_max_split, value)
-        self._save_insert()
-
-    def _on_max_split_changed(self, value: int) -> None:
-        if self._loading:
-            return
-        if value < self.spinBox_insert_min_split.value():
-            set_spin_value(self.spinBox_insert_min_split, value)
-        self._save_insert()
-
-    def _add_insert(self) -> None:
-        batch = self._current_batch()
-        if batch is None:
-            return
-        row = self.insert_model.add_row(InsertSpec())
-        self.table_inserts.selectRow(row)
-        self._mark_dirty()
-
-    def _remove_insert(self) -> None:
-        row = self.table_inserts.currentIndex().row()
-        if row < 0:
-            return
-        if self.insert_model.remove_row(row):
-            self.group_insert_edit.setEnabled(False)
-            self._mark_dirty()
-
-    def _open_insert_dialog(self) -> None:
-        dialog = InsertSequenceDialog(self.lineEdit_insert_seq.text(), self)
-        if dialog.exec() == dialog.DialogCode.Accepted:
-            self.lineEdit_insert_seq.setText(dialog.get_text())
-
-    # ------------------------------------------------------------------
-    # Repeats
-    # ------------------------------------------------------------------
-    def _current_repeat(self) -> RepeatSpec | None:
-        row = self.table_repeats.currentIndex().row()
-        return self.repeat_model.item_at(row)
-
-    def _on_repeat_selected(self, *_args) -> None:
-        repeat = self._current_repeat()
-        if repeat is None:
-            self.group_repeat_edit.setEnabled(False)
-            return
-        self.group_repeat_edit.setEnabled(True)
-        previous_loading = self._loading
-        self._loading = True
-        try:
-            with block_signals(
-                self.lineEdit_pattern,
-                self.doubleSpinBox_likelihood,
-                self.spinBox_max_reps,
-                self.spinBox_min_reps,
-            ):
-                self.lineEdit_pattern.setText(repeat.pattern)
-                self.doubleSpinBox_likelihood.setValue(repeat.likelihood)
-                self.spinBox_max_reps.setValue(repeat.pattern_max_reps)
-                self.spinBox_min_reps.setValue(repeat.pattern_min_reps)
-        finally:
-            self._loading = previous_loading
-
-    def _save_repeat(self, *_args) -> None:
-        if self._loading:
-            return
-        repeat = self._current_repeat()
-        if repeat is None:
-            return
-        repeat.pattern = self.lineEdit_pattern.text()
-        repeat.likelihood = self.doubleSpinBox_likelihood.value()
-        repeat.pattern_max_reps = self.spinBox_max_reps.value()
-        repeat.pattern_min_reps = self.spinBox_min_reps.value()
-        self.repeat_model.update_row(self.table_repeats.currentIndex().row())
-        self._mark_dirty()
-
-    def _on_max_reps_changed(self, value: int) -> None:
-        if self._loading:
-            return
-        if value < self.spinBox_min_reps.value():
-            set_spin_value(self.spinBox_min_reps, value)
-        self._save_repeat()
-
-    def _on_min_reps_changed(self, value: int) -> None:
-        if self._loading:
-            return
-        if value > self.spinBox_max_reps.value():
-            set_spin_value(self.spinBox_max_reps, value)
-        self._save_repeat()
-
-    def _add_repeat(self) -> None:
-        batch = self._current_batch()
-        if batch is None:
-            return
-        row = self.repeat_model.add_row(RepeatSpec())
-        self.table_repeats.selectRow(row)
-        self._mark_dirty()
-
-    def _remove_repeat(self) -> None:
-        row = self.table_repeats.currentIndex().row()
-        if row < 0:
-            return
-        if self.repeat_model.remove_row(row):
-            self.group_repeat_edit.setEnabled(False)
-            self._mark_dirty()
-
-    # ------------------------------------------------------------------
-    # Output paths
-    # ------------------------------------------------------------------
-    def _select_output_file(self, kind: str, file_filter: str) -> None:
-        names = default_output_names(next(iter(self.state.batches), None))
-        initial_dir = Path(self.session.last_directory)
-        initial = str(initial_dir / names[kind])
-        path, _selected = QFileDialog.getSaveFileName(
-            self, f"Select {kind} output", initial, file_filter
-        )
-        if not path:
-            return
-        self.session.last_directory = str(Path(path).parent)
-        self.session.save()
-        widget = {
-            "report": self.lineEdit_report,
-            "config": self.lineEdit_config_json,
-            "fasta": self.lineEdit_fasta,
-        }[kind]
-        widget.setText(path)
-        self._on_output_paths_changed()
-
-    def _on_output_paths_changed(self) -> None:
-        self.state.output.fasta = self.lineEdit_fasta.text().strip()
-        self.state.output.report = self.lineEdit_report.text().strip()
-        self.state.output.config = self.lineEdit_config_json.text().strip()
-        self.session.update_outputs(
-            self.state.current_config_path,
-            report_path=self.state.output.report,
-            fasta_path=self.state.output.fasta,
-            config_json_path=self.state.output.config,
-        )
-        self.session.save()
-
-    # ------------------------------------------------------------------
-    # Validation and generation
-    # ------------------------------------------------------------------
-    def _validate_configuration(self) -> bool:
-        issues = validate_state(self.state)
-        if has_errors(issues):
-            self._show_issues(issues, "Configuration has errors")
-            return False
-        config = state_to_config(self.state)
-        try:
-            self.generator.validate(config)
-        except (ValidationError, GeneratorUnavailable) as exc:
-            self._show_error(str(exc))
-            return False
-        except SeqModellerError as exc:
-            self._show_error(str(exc))
-            return False
-        if issues:
-            self._show_issues(issues, "Configuration is valid (with warnings)")
-        else:
-            QMessageBox.information(self, "Validation", "Configuration is valid.")
-        return True
-
-    def _generate(self) -> None:
-        if self._running:
-            return
-        self._on_output_paths_changed()
-        issues = validate_state(self.state)
-        issues.extend(
-            validate_output_paths(
-                self.state.output.fasta,
-                self.state.output.report,
-                self.state.output.config,
-            )
-        )
-        if has_errors(issues):
-            self._show_issues(issues, "Cannot generate")
-            return
-
-        config = state_to_config(self.state)
-        try:
-            self.generator.validate(config)
-        except (ValidationError, GeneratorUnavailable) as exc:
-            self._show_error(str(exc))
-            return
-        except SeqModellerError as exc:
-            self._show_error(str(exc))
-            return
-
-        request = GenerationRequest(
-            config=config,
-            fasta_path=Path(self.state.output.fasta) if self.state.output.fasta else None,
-            report_path=Path(self.state.output.report) if self.state.output.report else None,
-            config_path=Path(self.state.output.config) if self.state.output.config else None,
-            seed=self.state.settings.seed,
-        )
-        self._start_generation(request)
-
-    def _start_generation(self, request: GenerationRequest) -> None:
-        self._running = True
-        self._request = request
-        self._cancel_event = threading.Event()
-        self._update_actions()
-
-        self._progress = QProgressDialog(
-            "Generating sequences with fastamodeller...", "Cancel", 0, 0, self
-        )
-        self._progress.setWindowTitle("Generating")
-        self._progress.setWindowModality(Qt.WindowModality.WindowModal)
-        self._progress.setMinimumDuration(0)
-        self._progress.canceled.connect(self._cancel_generation)
-        self._progress.show()
-
-        self._thread = QThread(self)
-        self._worker = GenerationWorker(self.generator, request, self._cancel_event)
-        self._worker.moveToThread(self._thread)
-        self._thread.started.connect(self._worker.run)
-        self._worker.finished.connect(self._on_generation_finished)
-        self._worker.failed.connect(self._on_generation_failed)
-        self._worker.cancelled.connect(self._on_generation_cancelled)
-        self._worker.finished.connect(self._thread.quit)
-        self._worker.failed.connect(self._thread.quit)
-        self._worker.cancelled.connect(self._thread.quit)
-        self._thread.finished.connect(self._on_generation_thread_finished)
-        self._thread.finished.connect(self._worker.deleteLater)
-        self._thread.finished.connect(self._thread.deleteLater)
-        self._thread.start()
-
-    def _cancel_generation(self) -> None:
-        if self._cancel_event is not None:
-            self._cancel_event.set()
-            self.statusbar.showMessage("Cancelling generation...")
-
-    def _on_generation_finished(self, outcome: GenerationOutcome) -> None:
-        self._close_progress()
-        request = self._request
-        if request is not None and request.config_path is not None:
-            self.state.current_config_path = str(request.config_path)
-            self.session.add_recent(
-                request.config_path,
-                report_path=self.state.output.report,
-                fasta_path=self.state.output.fasta,
-                config_json_path=self.state.output.config,
-            )
-            self._update_recent_menu()
-        if outcome.seed is not None:
-            self.state.settings.seed = outcome.seed
-            self._set_settings_widgets()
-
-        folder = self._generation_folder(request)
-        message = QMessageBox(self)
-        message.setIcon(QMessageBox.Icon.Information)
-        message.setWindowTitle("Generation complete")
-        message.setText("Files generated successfully.")
-        if outcome.seed is not None:
-            message.setInformativeText(f"Seed: {outcome.seed}")
-        open_button = None
-        if folder is not None:
-            open_button = message.addButton(
-                "Open output folder", QMessageBox.ButtonRole.ActionRole
-            )
-        message.addButton(QMessageBox.StandardButton.Ok)
-        message.exec()
-        if open_button is not None and message.clickedButton() is open_button:
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
-        self.statusbar.showMessage("Generation complete")
-
-    def _on_generation_failed(self, message: str) -> None:
-        self._close_progress()
-        self._show_error(message)
-        self.statusbar.showMessage("Generation failed")
-
-    def _on_generation_cancelled(self) -> None:
-        self._close_progress()
-        self.statusbar.showMessage("Generation cancelled")
-
-    def _on_generation_thread_finished(self) -> None:
-        self._running = False
-        self._worker = None
-        self._thread = None
-        self._cancel_event = None
-        self._request = None
-        self._update_actions()
-
-    def _close_progress(self) -> None:
-        if self._progress is not None:
-            self._progress.close()
-            self._progress.deleteLater()
-            self._progress = None
-
-    def _generation_folder(self, request: GenerationRequest | None) -> Path | None:
-        if request is None:
+            return state
+        except (OSError, ValueError, SeqModellerError):
             return None
-        for path in (request.fasta_path, request.report_path, request.config_path):
-            if path is not None:
-                return Path(path).expanduser().resolve().parent
-        return None
 
-    # ------------------------------------------------------------------
-    # Import / export / recent files
-    # ------------------------------------------------------------------
+    def _save_draft(self) -> None:
+        try:
+            atomic_write_json(self._draft_path(), state_to_document(self.state))
+        except OSError:
+            pass
+
     def _load_session(self) -> None:
         self.session.load()
         self._update_recent_menu()
-        self.lineEdit_report.setText("")
-        self.lineEdit_fasta.setText("")
-        self.lineEdit_config_json.setText("")
 
     def _update_recent_menu(self) -> None:
-        for action in self._recent_actions:
-            self.menuRecent_files.removeAction(action)
+        self.recent_menu.clear()
         self._recent_actions.clear()
         for entry in self.session.recent_files:
             action = QAction(Path(entry.config_path).name, self)
@@ -1074,20 +448,522 @@ class MainWindow(QMainWindow):
             action.triggered.connect(
                 lambda _checked=False, path=entry.config_path: self._open_recent(path)
             )
-            self.menuRecent_files.insertAction(self.actionRemove_recent_files, action)
+            self.recent_menu.addAction(action)
             self._recent_actions.append(action)
-        if self._recent_actions:
-            separator = self.menuRecent_files.insertSeparator(
-                self.actionRemove_recent_files
+        if not self._recent_actions:
+            self.recent_menu.addAction("No recent configs").setEnabled(False)
+
+    # ------------------------------------------------------------------
+    # State synchronisation
+    # ------------------------------------------------------------------
+    def _refresh_all(self, select: tuple[str, str] | None = None) -> None:
+        with block_signals(
+            self.molecule_combo,
+            self.id_padding,
+            self.seq_wrap,
+            self.auto_preview,
+            self.name_edit,
+            self.random_seed,
+            self.seed_edit,
+        ):
+            index = self.molecule_combo.findData(self.state.settings.molecule)
+            self.molecule_combo.setCurrentIndex(max(0, index))
+            self.id_padding.setValue(self.state.settings.id_padding)
+            self.seq_wrap.setValue(self.state.settings.seq_wrap or 0)
+            self.auto_preview.setChecked(self.state.settings.auto_preview)
+            self.name_edit.setText(self.state.name)
+            self.random_seed.setChecked(self.state.settings.seed is None)
+            self.seed_edit.setEnabled(self.state.settings.seed is not None)
+            if self.state.settings.seed is not None:
+                self.seed_edit.setText(str(self.state.settings.seed))
+        self.mode_label.setText(
+            "Synthetic alignments" if self.state.is_alignment else "Random sequences"
+        )
+        if self.state.is_alignment and self.state.reference.source == "generate":
+            self._contigs = list(self.state.reference.batches)
+        self._refresh_sidebar(select)
+        self.splitter.setCollapsible(0, True)
+        self._update_title()
+        self._update_actions()
+        if (
+            self.state.is_alignment
+            and self.state.reference.source == "fasta"
+            and self.state.reference.path
+            and Path(self.state.reference.path).expanduser().exists()
+        ):
+            path = self.state.reference.path
+            QTimer.singleShot(0, lambda: self._catalog_reference(path))
+
+    def _refresh_sidebar(self, select: tuple[str, str] | None = None) -> None:
+        self.sidebar.blockSignals(True)
+        self.sidebar.clear()
+        entries: list[tuple[str, str, str]] = []
+        if self.state.is_alignment:
+            entries.append(("reference", "", "Reference"))
+            entries.extend(
+                ("group", group.group_id, f"{group.group_id} · {group.count} seq")
+                for group in self.state.groups
             )
-            self._recent_actions.append(separator)
-        self.menuRecent_files.setEnabled(bool(self._recent_actions))
+        else:
+            entries.extend(
+                ("batch", base_id, f"{base_id} · {batch.generate} seq")
+                for base_id, batch in self.state.batches.items()
+            )
+        target_row = 0
+        for row, (kind, key, label) in enumerate(entries):
+            item = QListWidgetItem(label)
+            item.setData(Qt.ItemDataRole.UserRole, (kind, key))
+            self.sidebar.addItem(item)
+            if select and select == (kind, key):
+                target_row = row
+        if entries:
+            self.sidebar.setCurrentRow(target_row)
+            self._current_sidebar = (entries[target_row][0], entries[target_row][1])
+            self._load_selected_editor()
+        else:
+            self._current_sidebar = None
+            self.editor_stack.setCurrentWidget(self.empty_editor)
+        self.sidebar.blockSignals(False)
 
-    def _open_recent(self, path: str) -> None:
-        entry = self.session.find(path)
-        self._load_config_file(Path(path), entry)
+    def _sidebar_changed(self, current: QListWidgetItem | None, _previous=None) -> None:
+        if current is None:
+            self._current_sidebar = None
+            self.editor_stack.setCurrentWidget(self.empty_editor)
+            return
+        kind, key = current.data(Qt.ItemDataRole.UserRole)
+        self._current_sidebar = (kind, key)
+        self._load_selected_editor()
 
-    def _import_config(self) -> None:
+    def _load_selected_editor(self) -> None:
+        if self._current_sidebar is None:
+            self.editor_stack.setCurrentWidget(self.empty_editor)
+            return
+        kind, key = self._current_sidebar
+        molecule = self.state.settings.molecule_info
+        if kind == "batch":
+            batch = self.state.batches.get(key)
+            if batch is None:
+                return
+            self.batch_editor.set_batch(batch, molecule)
+            self.editor_stack.setCurrentWidget(self.batch_editor)
+        elif kind == "reference":
+            self.reference_editor.set_reference(self.state.reference, molecule)
+            self.editor_stack.setCurrentWidget(self.reference_editor)
+        elif kind == "group":
+            group = next(
+                (item for item in self.state.groups if item.group_id == key), None
+            )
+            if group is None:
+                return
+            self.group_editor.set_group(group, molecule, self._contigs)
+            self.editor_stack.setCurrentWidget(self.group_editor)
+
+    def _global_changed(self, *_args) -> None:
+        old_molecule = self.state.settings.molecule
+        self.state.settings.molecule = str(
+            self.molecule_combo.currentData() or "dna"
+        )
+        self.state.settings.id_padding = self.id_padding.value()
+        self.state.settings.seq_wrap = self.seq_wrap.value() or None
+        self.state.settings.auto_preview = self.auto_preview.isChecked()
+        if old_molecule != self.state.settings.molecule:
+            self._remap_compositions()
+            self._load_selected_editor()
+        self._mark_changed()
+
+    def _remap_compositions(self) -> None:
+        molecule = self.state.settings.molecule_info
+        allowed = molecule.allowed
+        for batch in list(self.state.batches.values()) + list(
+            self.state.reference.batches.values()
+        ):
+            composition = {
+                symbol: weight
+                for symbol, weight in batch.composition.items()
+                if symbol in allowed and weight > 0
+            }
+            if not composition:
+                composition = molecule.default_composition()
+            batch.composition = composition
+        for group in self.state.groups:
+            composition = {
+                symbol: weight
+                for symbol, weight in group.composition.items()
+                if symbol in allowed and weight > 0
+            }
+            if not composition:
+                composition = molecule.default_composition()
+            group.composition = composition
+
+    def _on_editor_changed(self) -> None:
+        self._update_sidebar_labels()
+        if self.state.is_alignment and self.state.reference.source == "generate":
+            self._contigs = list(self.state.reference.batches)
+        reference_path = self.state.reference.path
+        if (
+            self.state.is_alignment
+            and self.state.reference.source == "fasta"
+            and reference_path
+            and Path(reference_path).expanduser().exists()
+            and reference_path != self._catalog_path
+        ):
+            self._catalog_reference(reference_path)
+        self._mark_changed()
+
+    def _update_sidebar_labels(self) -> None:
+        for index in range(self.sidebar.count()):
+            item = self.sidebar.item(index)
+            kind, key = item.data(Qt.ItemDataRole.UserRole)
+            if kind == "batch":
+                batch = self.state.batches.get(key)
+                if batch is not None:
+                    item.setText(f"{key} · {batch.generate} seq")
+            elif kind == "group":
+                group = next(
+                    (entry for entry in self.state.groups if entry.group_id == key),
+                    None,
+                )
+                if group is not None:
+                    item.setText(f"{key} · {group.count} seq")
+
+    def _mark_changed(self) -> None:
+        self._stale = True
+        self._revision += 1
+        self.state.dirty = True
+        self.insight.set_stale(True)
+        self.state_label.setText("Out of date")
+        if self.result is not None:
+            self.stale_banner.setVisible(True)
+        self._update_actions()
+        self._update_title()
+        self._draft_timer.start(500)
+        if self.state.settings.auto_preview:
+            self._preview_timer.start(450)
+
+    def _update_title(self) -> None:
+        title = f"SeqModeller v{app_version()} — {self.state.name or 'Untitled experiment'}"
+        if self.state.dirty:
+            title += " *"
+        self.setWindowTitle(title)
+
+    def _update_actions(self) -> None:
+        self.action_generate.setEnabled(not self._running)
+        self.action_validate.setEnabled(not self._running)
+        self.action_cancel.setEnabled(self._running)
+        self.action_export.setEnabled(
+            self.result is not None
+            and not self.result.sampled
+            and not self._running
+            and not self._stale
+        )
+        self.pin_button.setEnabled(self.result is not None)
+        if self._running:
+            self.progress.setVisible(True)
+        else:
+            self.progress.setVisible(False)
+
+    # ------------------------------------------------------------------
+    # Sidebar operations
+    # ------------------------------------------------------------------
+    def _add_item(self) -> None:
+        if self.state.is_alignment:
+            self._add_group()
+        else:
+            self._add_batch()
+
+    def _add_batch(self) -> None:
+        name, accepted = QInputDialog.getText(self, "New batch", "Base ID:")
+        if not accepted or not name.strip():
+            return
+        base_id = name.strip()
+        if base_id in self.state.batches:
+            self._warn(f"Base ID '{base_id}' already exists")
+            return
+        batch = self.state.new_batch(base_id)
+        self.state.add_batch(batch)
+        self._mark_changed()
+        self._refresh_sidebar(("batch", base_id))
+
+    def _add_group(self) -> None:
+        name, accepted = QInputDialog.getText(self, "New alignment group", "Group ID:")
+        if not accepted or not name.strip():
+            return
+        group_id = name.strip()
+        if any(group.group_id == group_id for group in self.state.groups):
+            self._warn(f"Group '{group_id}' already exists")
+            return
+        group = self.state.new_group(group_id)
+        self.state.add_group(group)
+        self._mark_changed()
+        self._refresh_sidebar(("group", group_id))
+
+    def _remove_item(self) -> None:
+        if self._current_sidebar is None:
+            return
+        kind, key = self._current_sidebar
+        if kind == "batch":
+            reply = QMessageBox.question(
+                self, "Remove batch", f"Remove batch '{key}'?"
+            )
+            if reply == QMessageBox.StandardButton.Yes:
+                self.state.remove_batch(key)
+                self._mark_changed()
+                self._refresh_sidebar()
+        elif kind == "group":
+            reply = QMessageBox.question(
+                self, "Remove group", f"Remove alignment group '{key}'?"
+            )
+            if reply == QMessageBox.StandardButton.Yes:
+                self.state.remove_group(key)
+                self._mark_changed()
+                self._refresh_sidebar()
+        else:
+            self._warn("The reference cannot be removed from the experiment")
+
+    def _name_changed(self) -> None:
+        self.state.name = self.name_edit.text().strip() or "Untitled experiment"
+        self._mark_changed()
+
+    def _toggle_sidebar(self) -> None:
+        self.sidebar_frame.setVisible(not self.sidebar_frame.isVisible())
+
+    # ------------------------------------------------------------------
+    # Seed
+    # ------------------------------------------------------------------
+    def _seed_mode_changed(self, random_mode: bool) -> None:
+        self.seed_edit.setEnabled(not random_mode)
+        if random_mode:
+            self.state.settings.seed = None
+        else:
+            text = self.seed_edit.text().strip()
+            self.state.settings.seed = int(text) if text.isdigit() else 0
+        self._mark_changed()
+
+    def _seed_value_changed(self) -> None:
+        if self.random_seed.isChecked():
+            return
+        text = self.seed_edit.text().strip()
+        self.state.settings.seed = int(text) if text.isdigit() else 0
+        self._mark_changed()
+
+    def _pin_seed(self) -> None:
+        if self.result is None:
+            return
+        self.random_seed.setChecked(False)
+        self.seed_edit.setText(str(self.result.seed))
+        self.state.settings.seed = self.result.seed
+        self._mark_changed()
+
+    # ------------------------------------------------------------------
+    # Reference catalog
+    # ------------------------------------------------------------------
+    def _catalog_reference(self, path: str) -> None:
+        if not path:
+            return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            payload = self.service.cli.catalog(path)
+            self._catalog_path = path
+            self.reference_editor.set_catalog(payload)
+            self._contigs = [
+                str(contig.get("name", ""))
+                for contig in payload.get("contigs", [])
+                if int(contig.get("length", 0)) > 0
+            ]
+            if self._current_sidebar and self._current_sidebar[0] == "group":
+                self._load_selected_editor()
+            self.statusBar().showMessage(
+                f"Reference catalog: {payload.get('count', 0)} contig(s)"
+            )
+        except SeqModellerError as exc:
+            self._show_error(str(exc))
+        finally:
+            QApplication.restoreOverrideCursor()
+
+    # ------------------------------------------------------------------
+    # Generation
+    # ------------------------------------------------------------------
+    def _auto_preview(self) -> None:
+        if not self.state.settings.auto_preview or self._running:
+            return
+        if self._domain_issues():
+            return
+        self._start_run(sampled=True)
+
+    def _generate(self) -> None:
+        if self._running:
+            return
+        issues = self._domain_issues()
+        if issues:
+            self._show_issues(issues, "Cannot generate")
+            return
+        self._start_run(sampled=False)
+
+    def _domain_issues(self):
+        issues = validate_experiment(self.state)
+        if has_errors(issues):
+            self.state_label.setText("Fix configuration issues")
+            return issues
+        return []
+
+    def _start_run(self, sampled: bool) -> None:
+        if self._running:
+            return
+        self._running = True
+        self._stale = False
+        self._run_revision = self._revision
+        self.state_label.setText("Generating preview…" if sampled else "Generating…")
+        self._update_actions()
+        state = copy.deepcopy(self.state)
+        self._cancel_event = threading.Event()
+        seed = self.state.settings.seed
+        preview_seed = self._preview_seed if sampled and seed is None else None
+        self._thread = QThread(self)
+        self._worker = RunWorker(
+            self.service, state, sampled, preview_seed, self._cancel_event
+        )
+        self._worker.moveToThread(self._thread)
+        self._thread.started.connect(self._worker.run)
+        self._worker.finished.connect(self._on_run_finished)
+        self._worker.failed.connect(self._on_run_failed)
+        self._worker.cancelled.connect(self._on_run_cancelled)
+        self._worker.finished.connect(self._thread.quit)
+        self._worker.failed.connect(self._thread.quit)
+        self._worker.cancelled.connect(self._thread.quit)
+        self._thread.finished.connect(self._on_thread_finished)
+        self._thread.finished.connect(self._worker.deleteLater)
+        self._thread.finished.connect(self._thread.deleteLater)
+        self._thread.start()
+
+    def _cancel_run(self) -> None:
+        if self._cancel_event is not None:
+            self._cancel_event.set()
+            self.state_label.setText("Cancelling…")
+
+    def _on_run_finished(self, result) -> None:
+        self.result = result
+        self._stale = self._run_revision != self._revision
+        self.last_seed_label.setText(f"Last seed: {result.seed}")
+        if self._stale:
+            self.state_label.setText("Result out of date")
+        elif result.sampled:
+            self.state_label.setText("Preview")
+        else:
+            self.state_label.setText("Full run")
+        self.insight.set_result(result)
+        self.insight.set_stale(self._stale)
+        self.results.set_result(result)
+        self.stale_banner.setVisible(self._stale)
+        self.statusBar().showMessage(
+            f"{'Preview' if result.sampled else 'Generation'} complete · seed {result.seed}"
+        )
+        if not result.sampled and not self._stale:
+            self.action_export.setEnabled(True)
+
+    def _on_run_failed(self, message: str) -> None:
+        self.state_label.setText("Generation failed")
+        self._show_error(message)
+
+    def _on_run_cancelled(self) -> None:
+        self.state_label.setText("Cancelled")
+
+    def _on_thread_finished(self) -> None:
+        self._running = False
+        self._thread = None
+        self._worker = None
+        self._cancel_event = None
+        self._update_actions()
+        if self.state.settings.auto_preview and self._stale:
+            self._preview_timer.start(350)
+
+    # ------------------------------------------------------------------
+    # Validation and export
+    # ------------------------------------------------------------------
+    def _validate(self) -> None:
+        issues = self._domain_issues()
+        if issues:
+            self._show_issues(issues, "Configuration issues")
+            return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            message = self.service.validate(self.state)
+        except SeqModellerError as exc:
+            self._show_error(str(exc))
+            return
+        finally:
+            QApplication.restoreOverrideCursor()
+        QMessageBox.information(self, "Validation", message or "Configuration is valid.")
+        self.state_label.setText("Validated")
+
+    def _export(self) -> None:
+        if self.result is None or self.result.sampled:
+            self._warn("Run a full generation before exporting")
+            return
+        dialog = ExportDialog(
+            self.result, self.state, self.session.last_directory, self
+        )
+        if dialog.exec() != dialog.DialogCode.Accepted:
+            return
+        self.session.last_directory = dialog.destination.text()
+        self.session.save()
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            written = ExportService().export(
+                self.result, self.state, dialog.options()
+            )
+        except SeqModellerError as exc:
+            self._show_error(str(exc))
+            return
+        finally:
+            QApplication.restoreOverrideCursor()
+        self.statusBar().showMessage(f"Exported {len(written)} file(s)")
+        message = QMessageBox(self)
+        message.setIcon(QMessageBox.Icon.Information)
+        message.setText("Export complete")
+        message.setInformativeText(f"{len(written)} file(s) written.")
+        if written:
+            open_button = message.addButton(
+                "Open folder", QMessageBox.ButtonRole.ActionRole
+            )
+            message.addButton(QMessageBox.StandardButton.Ok)
+            message.exec()
+            if message.clickedButton() is open_button:
+                QDesktopServices.openUrl(
+                    QUrl.fromLocalFile(str(written[0].parent))
+                )
+        else:
+            message.exec()
+
+    # ------------------------------------------------------------------
+    # Config files
+    # ------------------------------------------------------------------
+    def _new_experiment(self) -> None:
+        item, accepted = QInputDialog.getItem(
+            self,
+            "New experiment",
+            "Experiment type:",
+            ["Random sequences", "Synthetic alignments"],
+            0,
+            False,
+        )
+        if not accepted:
+            return
+        if not self._confirm_discard():
+            return
+        self.state = (
+            self._new_alignment_state()
+            if item == "Synthetic alignments"
+            else self._new_random_state()
+        )
+        self.result = None
+        self.insight.set_stale(True)
+        self.stale_banner.setVisible(False)
+        self.results.clear()
+        self._refresh_all()
+
+    def _open_config(self) -> None:
+        if not self._confirm_discard():
+            return
         path, _selected = QFileDialog.getOpenFileName(
             self,
             "Open configuration",
@@ -1095,78 +971,60 @@ class MainWindow(QMainWindow):
             "JSON files (*.json);;All files (*)",
         )
         if path:
-            self._load_config_file(Path(path), None)
+            self._load_config(Path(path), None)
 
-    def _load_config_file(self, path: Path, entry: RecentFile | None) -> None:
-        if not self._confirm_discard_changes():
+    def _open_recent(self, path: str) -> None:
+        if not self._confirm_discard():
             return
+        entry = self.session.find(path)
+        self._load_config(Path(path), entry)
+
+    def _load_config(self, path: Path, entry: RecentFile | None) -> None:
         try:
             raw = read_json(path)
-            new_state, issues = config_to_state(raw)
+            state, _issues = config_to_state(raw)
         except (ConfigFormatError, OutputError, SeqModellerError) as exc:
             self._show_error(str(exc))
             return
-
         if entry is not None:
-            new_state.output.fasta = entry.fasta_path
-            new_state.output.report = entry.report_path
-            new_state.output.config = entry.config_json_path
+            state.name = state.name or Path(path).stem
         else:
-            new_state.output = self.state.output
-        new_state.current_config_path = str(path.resolve())
-        new_state.dirty = False
-        self.state = new_state
-        self.session.last_directory = str(path.parent)
-        self.session.add_recent(
-            path,
-            report_path=self.state.output.report,
-            fasta_path=self.state.output.fasta,
-            config_json_path=self.state.output.config,
-        )
-        self._refresh_from_state(select_first=True)
-        self._load_output_widgets()
-        self._update_recent_menu()
-        self.session.save()
-        if issues:
-            self._show_issues(
-                issues,
-                f"Configuration imported with {len(issues)} warning(s)",
+            state.name = Path(path).stem
+        if (
+            state.is_alignment
+            and state.reference.source == "fasta"
+            and state.reference.path
+            and not Path(state.reference.path).expanduser().is_absolute()
+        ):
+            state.reference.path = str(
+                (path.parent / state.reference.path).expanduser().resolve()
             )
-        self.statusbar.showMessage(f"Opened {path}")
-
-    def _new_config(self) -> None:
-        if not self._confirm_discard_changes():
-            return
-        self.state = AppState()
-        self._refresh_from_state(select_first=False)
-        self._load_output_widgets()
-        self.statusbar.showMessage("New configuration")
+        state.current_config_path = str(path.resolve())
+        state.dirty = False
+        self.state = state
+        self.session.last_directory = str(path.parent)
+        self.session.add_recent(path)
+        self._update_recent_menu()
+        self.result = None
+        self.insight.set_stale(True)
+        self.stale_banner.setVisible(False)
+        self.results.clear()
+        self._refresh_all()
+        self.statusBar().showMessage(f"Opened {path}")
 
     def _save_config(self, force_dialog: bool = False) -> bool:
-        issues = validate_state(self.state)
+        issues = validate_experiment(self.state)
         if has_errors(issues):
-            reply = QMessageBox.question(
-                self,
-                "Invalid configuration",
-                format_issues([issue for issue in issues if issue.severity == ERROR])
-                + "\n\nSave the configuration anyway?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No,
-            )
-            if reply != QMessageBox.StandardButton.Yes:
-                return False
-
+            self._show_issues(issues, "Cannot save invalid configuration")
+            return False
         path_text = self.state.current_config_path or ""
         if force_dialog or not path_text:
             suggested = str(
                 Path(self.session.last_directory)
-                / (f"{next(iter(self.state.batches), 'sequences')}_config.json")
+                / f"{self.state.name.replace(' ', '_') or 'experiment'}_config.json"
             )
             path_text, _selected = QFileDialog.getSaveFileName(
-                self,
-                "Save configuration",
-                suggested,
-                "JSON files (*.json);;All files (*)",
+                self, "Save configuration", suggested, "JSON files (*.json)"
             )
             if not path_text:
                 return False
@@ -1174,48 +1032,26 @@ class MainWindow(QMainWindow):
         if path.suffix.lower() != ".json":
             path = path.with_suffix(".json")
         try:
-            atomic_write_json(path, state_to_config(self.state))
+            atomic_write_json(path, config_for_state(self.state))
         except OutputError as exc:
             self._show_error(str(exc))
             return False
         self.state.current_config_path = str(path.resolve())
         self.state.dirty = False
         self.session.last_directory = str(path.parent)
-        self.session.add_recent(
-            path,
-            report_path=self.state.output.report,
-            fasta_path=self.state.output.fasta,
-            config_json_path=self.state.output.config,
-        )
+        self.session.add_recent(path)
         self._update_recent_menu()
         self._update_title()
-        self.statusbar.showMessage(f"Saved {path}")
+        self.statusBar().showMessage(f"Saved {path}")
         return True
 
-    def _load_output_widgets(self) -> None:
-        self.lineEdit_fasta.setText(self.state.output.fasta)
-        self.lineEdit_report.setText(self.state.output.report)
-        self.lineEdit_config_json.setText(self.state.output.config)
-
-    def _clear_recent_files(self) -> None:
-        reply = QMessageBox.question(
-            self,
-            "Clear recent files",
-            "Clear the recent files list?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if reply == QMessageBox.StandardButton.Yes:
-            self.session.clear_recent()
-            self._update_recent_menu()
-
-    def _confirm_discard_changes(self) -> bool:
+    def _confirm_discard(self) -> bool:
         if not self.state.dirty:
             return True
         reply = QMessageBox.question(
             self,
             "Unsaved changes",
-            "The current configuration has unsaved changes. Save them first?",
+            "Save the current experiment before continuing?",
             QMessageBox.StandardButton.Save
             | QMessageBox.StandardButton.Discard
             | QMessageBox.StandardButton.Cancel,
@@ -1228,60 +1064,30 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     # Misc
     # ------------------------------------------------------------------
-    def _show_about(self) -> None:
+    def _about(self) -> None:
         try:
-            generator_version = self.generator.version()
+            version = self.service.cli.version()
         except SeqModellerError:
-            generator_version = "not available"
-        AboutDialog(app_version(), generator_version, self).exec()
+            version = "not available"
+        AboutDialog(app_version(), version, self).exec()
 
-    def _mark_dirty(self) -> None:
-        self.state.dirty = True
-        self._update_title()
-        self._update_actions()
-
-    def _update_title(self) -> None:
-        title = f"SeqModeller v{app_version()}"
-        if self.state.current_config_path:
-            title += f" - {Path(self.state.current_config_path).name}"
-        if self.state.dirty:
-            title += " *"
-        self.setWindowTitle(title)
-
-    def _update_actions(self) -> None:
-        self.btn_generate.setEnabled(not self._running)
-        self.actionValidate.setEnabled(bool(self.state.batches))
-        self.btn_new_seq.setEnabled(bool(self.lineEdit_base_id.text().strip()))
-
-    def _show_issues(self, issues: list[ValidationIssue], title: str) -> None:
-        errors = [issue for issue in issues if issue.severity == ERROR]
-        warnings = [issue for issue in issues if issue.severity == WARNING]
-        blocks: list[str] = []
-        if errors:
-            blocks.append(format_issues(errors))
-        if warnings:
-            blocks.append("Warnings:\n" + format_issues(warnings))
-        QMessageBox.warning(self, title, "\n\n".join(blocks) or "No issues found.")
-
-    def _show_warning(self, message: str) -> None:
-        QMessageBox.warning(self, "Warning", message)
+    def _show_issues(self, issues, title: str) -> None:
+        QMessageBox.warning(self, title, format_issues(issues))
 
     def _show_error(self, message: str) -> None:
         QMessageBox.critical(self, "Error", message)
 
+    def _warn(self, message: str) -> None:
+        QMessageBox.warning(self, "Warning", message)
+
     def closeEvent(self, event) -> None:
         if self._running:
-            QMessageBox.information(
-                self,
-                "Generation in progress",
-                "Please wait for the generation to finish or cancel it before "
-                "closing the application.",
-            )
+            self._warn("Cancel the running generation before closing")
             event.ignore()
             return
-        if not self._confirm_discard_changes():
+        if not self._confirm_discard():
             event.ignore()
             return
-        self._on_output_paths_changed()
+        self._save_draft()
         self.session.save()
         event.accept()

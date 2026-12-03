@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -295,3 +296,190 @@ def validate_output_paths(
         else:
             seen[resolved] = label
     return issues
+
+
+_GROUP_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
+
+
+def _validate_alignment_group(
+    group, molecule_key: str, index: int
+) -> list[ValidationIssue]:
+    from .models import AlignmentGroup
+
+    assert isinstance(group, AlignmentGroup)
+    issues: list[ValidationIssue] = []
+    path = f"groups[{index}]"
+    if not _GROUP_ID_RE.fullmatch(group.group_id):
+        issues.append(
+            ValidationIssue(
+                f"{path}.id",
+                "may only contain letters, numbers, '.', '_', ':' and '-'",
+            )
+        )
+    if group.count < 1:
+        issues.append(ValidationIssue(f"{path}.count", "must be at least 1"))
+    for field, value in (
+        ("identity", group.identity),
+        ("gap_rate", group.gap_rate),
+        ("indel_deletion_fraction", group.indel_deletion_fraction),
+        ("variable_positions", group.variable_positions),
+    ):
+        if not 0 <= value <= 1:
+            issues.append(
+                ValidationIssue(f"{path}.{field}", "must be between 0 and 1")
+            )
+    if group.identity < 1 and len(group.composition) < 2:
+        issues.append(
+            ValidationIssue(
+                f"{path}.proportion",
+                "must contain at least two symbols to introduce substitutions",
+            )
+        )
+    if group.variable_positions > 0 and group.count == 1:
+        issues.append(
+            ValidationIssue(
+                f"{path}.variable_positions",
+                "must be 0 when count is 1",
+            )
+        )
+    if group.count > 1 and group.variable_positions > 0:
+        divergence = 1.0 - group.identity
+        minimum_divergence = group.variable_positions / group.count
+        maximum_divergence = 1.0 - minimum_divergence
+        if (
+            divergence < minimum_divergence - 1e-12
+            or divergence > maximum_divergence + 1e-12
+        ):
+            issues.append(
+                ValidationIssue(
+                    f"{path}",
+                    "identity and variable_positions are incompatible for "
+                    f"{group.count} sequences; 1 - identity must be between "
+                    f"{minimum_divergence:.4f} and {maximum_divergence:.4f}",
+                )
+            )
+
+    if group.use_locus:
+        if not group.locus_contig.strip():
+            issues.append(
+                ValidationIssue(f"{path}.locus.contig", "cannot be empty")
+            )
+        if group.locus_start < 1 or group.locus_end < 1:
+            issues.append(
+                ValidationIssue(f"{path}.locus", "coordinates must be at least 1")
+            )
+        if group.locus_end < group.locus_start:
+            issues.append(
+                ValidationIssue(
+                    f"{path}.locus.end", "cannot be lower than start"
+                )
+            )
+    else:
+        if group.region_min < 1 or group.region_max < 1:
+            issues.append(
+                ValidationIssue(
+                    f"{path}.region_len", "lengths must be at least 1"
+                )
+            )
+        if group.region_min > group.region_max:
+            issues.append(
+                ValidationIssue(
+                    f"{path}.region_len.min",
+                    "cannot be greater than region_len.max",
+                )
+            )
+
+    if group.gap_rate > 0:
+        if group.gap_min < 1 or group.gap_max < 1:
+            issues.append(
+                ValidationIssue(
+                    f"{path}.gap_length", "gap lengths must be at least 1"
+                )
+            )
+        if group.gap_min > group.gap_max:
+            issues.append(
+                ValidationIssue(
+                    f"{path}.gap_length.min",
+                    "cannot be greater than gap_length.max",
+                )
+            )
+        if not group.gap_min <= group.gap_mean <= group.gap_max:
+            issues.append(
+                ValidationIssue(
+                    f"{path}.gap_length.mean",
+                    "must be between gap_length.min and gap_length.max",
+                )
+            )
+    issues.extend(
+        _validate_composition(
+            molecule_key, group.composition, f"{path}.proportion"
+        )
+    )
+    return issues
+
+
+def validate_alignment_state(state: AppState) -> list[ValidationIssue]:
+    issues: list[ValidationIssue] = []
+    molecule_key = state.settings.molecule
+    if molecule_key not in MOLECULES:
+        issues.append(
+            ValidationIssue(
+                "molecule",
+                f"unknown molecule '{molecule_key}'. Valid values: "
+                f"{', '.join(sorted(MOLECULES))}",
+            )
+        )
+        molecule_key = "dna"
+    if state.settings.id_padding < 0:
+        issues.append(ValidationIssue("id_padding", "must be zero or greater"))
+    if state.settings.seq_wrap is not None and state.settings.seq_wrap < 1:
+        issues.append(
+            ValidationIssue("seq_wrap", "must be a positive integer or disabled")
+        )
+    if state.settings.seed is not None and state.settings.seed < 0:
+        issues.append(ValidationIssue("seed", "must be zero or greater"))
+
+    if state.reference.source == "fasta":
+        if not state.reference.path.strip():
+            issues.append(
+                ValidationIssue("genome.path", "select a reference FASTA file")
+            )
+        elif not Path(state.reference.path).expanduser().exists():
+            issues.append(
+                ValidationIssue(
+                    "genome.path",
+                    f"reference FASTA not found: {state.reference.path}",
+                )
+            )
+    else:
+        if not state.reference.batches:
+            issues.append(
+                ValidationIssue(
+                    "genome.sequences",
+                    "add at least one sequence batch for the generated reference",
+                )
+            )
+        for batch in state.reference.batches.values():
+            issues.extend(validate_batch(batch, molecule_key))
+
+    if not state.groups:
+        issues.append(ValidationIssue("groups", "add at least one alignment group"))
+    seen: set[str] = set()
+    for index, group in enumerate(state.groups):
+        if group.group_id in seen:
+            issues.append(
+                ValidationIssue(
+                    f"groups[{index}].id", f"duplicate group id '{group.group_id}'"
+                )
+            )
+        seen.add(group.group_id)
+        issues.extend(_validate_alignment_group(group, molecule_key, index))
+    return issues
+
+
+def validate_experiment(state: AppState) -> list[ValidationIssue]:
+    from .models import MODE_ALIGNMENT
+
+    if state.mode == MODE_ALIGNMENT:
+        return validate_alignment_state(state)
+    return validate_state(state)
