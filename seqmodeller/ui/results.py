@@ -86,6 +86,18 @@ class OverviewView(QWidget):
         layout.addWidget(self.summary)
         layout.addStretch(1)
 
+    def clear(self) -> None:
+        for card in (
+            self.seed_card,
+            self.sequences_card,
+            self.bases_card,
+            self.mean_card,
+            self.quality_card,
+        ):
+            card.set_value("—")
+        self.quality_card.title.setText("GC / identity")
+        self.summary.setText("Generate a preview or a full run to explore results.")
+
     def set_result(self, result: RunResult) -> None:
         self.seed_card.set_value(str(result.seed))
         self.sequences_card.set_value(str(result.summary.total_sequences))
@@ -139,6 +151,13 @@ class ChartsStatsView(QWidget):
         self.table.verticalHeader().setVisible(False)
         self.table.horizontalHeader().setStretchLastSection(True)
         layout.addWidget(self.table, 1)
+
+    def clear(self) -> None:
+        self.composition.set_composition({})
+        self.lengths.set_values([])
+        self.metric_chart.set_data([])
+        self.table.setRowCount(0)
+        self.table.setColumnCount(0)
 
     def set_result(self, result: RunResult) -> None:
         self.composition.set_composition(result.summary.composition)
@@ -224,6 +243,12 @@ class SequenceTableModel(QAbstractTableModel):
         self._result: RunResult | None = None
         self._stats: dict[str, AlignmentSequenceStats] = {}
 
+    def clear(self) -> None:
+        self.beginResetModel()
+        self._result = None
+        self._stats = {}
+        self.endResetModel()
+
     def set_result(self, result: RunResult) -> None:
         self.beginResetModel()
         self._result = result
@@ -297,6 +322,11 @@ class SequencesView(QWidget):
         bottom.addLayout(side)
         layout.addLayout(bottom, 1)
         self._result: RunResult | None = None
+
+    def clear(self) -> None:
+        self._result = None
+        self.model.clear()
+        self.detail.clear()
 
     def set_result(self, result: RunResult) -> None:
         self._result = result
@@ -560,6 +590,13 @@ class AlignmentView(QWidget):
         self.conservation = ConservationOverview()
         self.conservation.seeked.connect(self._seek_alignment)
         layout.addWidget(self.conservation)
+        self.empty_label = QLabel(
+            "Generate a synthetic alignment to inspect its gapped alignment here."
+        )
+        self.empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty_label.setWordWrap(True)
+        self.empty_label.setObjectName("Muted")
+        layout.addWidget(self.empty_label, 1)
         self.model = AlignmentModel()
         self.table = QTableView()
         self.table.setModel(self.model)
@@ -579,6 +616,18 @@ class AlignmentView(QWidget):
             self._update_conservation_viewport
         )
         self._result: RunResult | None = None
+        self.clear()
+
+    def clear(self) -> None:
+        self._result = None
+        self.group_combo.blockSignals(True)
+        self.group_combo.clear()
+        self.group_combo.blockSignals(False)
+        self.model.set_rows([])
+        self.conservation.set_rows([])
+        self.empty_label.setVisible(True)
+        self.table.setVisible(False)
+        self.legend.setVisible(False)
 
     def set_result(self, result: RunResult) -> None:
         self._result = result
@@ -589,8 +638,17 @@ class AlignmentView(QWidget):
             self.group_combo.addItem(key)
         self.group_combo.blockSignals(False)
         if keys:
+            self.empty_label.setVisible(False)
+            self.table.setVisible(True)
+            self.legend.setVisible(True)
             self.group_combo.setCurrentIndex(0)
             self._load_group()
+        else:
+            self.clear()
+            if result.is_alignment:
+                self.empty_label.setText(
+                    "The run did not produce aligned FASTA files for any group."
+                )
 
     def _load_group(self) -> None:
         if self._result is None:
@@ -599,6 +657,7 @@ class AlignmentView(QWidget):
         path = self._result.aligned_files.get(group)
         if path is None or not path.exists():
             self.model.set_rows([])
+            self.empty_label.setVisible(True)
             return
         rows = load_aligned_fasta(path)
         self.model.set_rows(rows)
@@ -666,20 +725,34 @@ class ResultsPanel(QTabWidget):
         self.sequences = SequencesView()
         self.alignments = AlignmentView()
         self.addTab(self.overview, "Overview")
-        self.addTab(self.charts, "Charts & Stats")
+        self.addTab(self.charts, "Charts")
         self.addTab(self.sequences, "Sequences")
         self.addTab(self.alignments, "Alignments")
-        self.setTabEnabled(self.indexOf(self.alignments), False)
+        self.setTabToolTip(1, "Detailed charts and statistics")
+        self.setTabToolTip(2, "Generated sequences")
+        self.setTabToolTip(3, "Gapped alignment viewer")
+        self.tabBar().setUsesScrollButtons(False)
+        self.tabBar().setElideMode(Qt.TextElideMode.ElideNone)
+        self.alignment_index = self.indexOf(self.alignments)
+        self.setTabVisible(self.alignment_index, False)
         self._result: RunResult | None = None
+
+    def set_alignment_mode(self, enabled: bool) -> None:
+        self.setTabVisible(self.alignment_index, enabled)
+        if not enabled and self.currentIndex() == self.alignment_index:
+            self.setCurrentWidget(self.overview)
 
     def set_result(self, result: RunResult) -> None:
         self._result = result
+        self.set_alignment_mode(result.is_alignment)
         self.overview.set_result(result)
         self.charts.set_result(result)
         self.sequences.set_result(result)
         self.alignments.set_result(result)
-        index = self.indexOf(self.alignments)
-        self.setTabEnabled(index, result.is_alignment)
 
     def clear(self) -> None:
         self._result = None
+        self.overview.clear()
+        self.charts.clear()
+        self.sequences.clear()
+        self.alignments.clear()

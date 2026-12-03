@@ -117,3 +117,45 @@ def test_remove_batch(qapp, tmp_path, monkeypatch):
     assert window.state.batches == {}
     window.state.dirty = False
     window.close()
+
+
+def test_molecule_change_resets_composition(qapp, tmp_path, monkeypatch):
+    _patch_questions(monkeypatch)
+    window = MainWindow(FakeService(), SessionStore(tmp_path / "session.json"), draft_path=tmp_path / "draft.json")
+    window.auto_preview.setChecked(False)
+    window.molecule_combo.setCurrentIndex(window.molecule_combo.findData("rna"))
+    composition = window.state.batches["SEQ"].composition
+    assert window.state.settings.molecule == "rna"
+    assert set(composition) == {"A", "C", "G", "U"}
+    assert "T" not in composition
+
+    window.molecule_combo.setCurrentIndex(window.molecule_combo.findData("protein"))
+    composition = window.state.batches["SEQ"].composition
+    from seqmodeller.domain.molecules import PROTEIN
+
+    assert set(composition) == set(PROTEIN.canonical)
+    window.state.dirty = False
+    window.close()
+
+
+def test_alignment_tab_is_visible_only_for_alignment_mode(qapp, tmp_path, monkeypatch):
+    _patch_questions(monkeypatch)
+    window = MainWindow(FakeService(), SessionStore(tmp_path / "session.json"), draft_path=tmp_path / "draft.json")
+    window.auto_preview.setChecked(False)
+    assert not window.results.isTabVisible(window.results.alignment_index)
+    window._start_new_experiment("alignment", force=True)
+    assert window.results.isTabVisible(window.results.alignment_index)
+    window.state.dirty = False
+    window.close()
+
+
+def test_insight_strip_keeps_fixed_height(qapp, tmp_path, monkeypatch):
+    _patch_questions(monkeypatch)
+    window = MainWindow(FakeService(), SessionStore(tmp_path / "session.json"), draft_path=tmp_path / "draft.json")
+    window.auto_preview.setChecked(False)
+    height = window.insight.height()
+    window.insight.clear()
+    assert window.insight.height() == height
+    assert window.stale_banner.height() == 20
+    window.state.dirty = False
+    window.close()

@@ -40,9 +40,10 @@ from PyQt6.QtWidgets import (
 
 from ..domain.models import (
     MODE_ALIGNMENT,
+    MODE_RANDOM,
     AppState,
 )
-from ..domain.molecules import MOLECULES
+from ..domain.molecules import MOLECULES, get_molecule
 from ..domain.serialization import (
     config_for_state,
     config_to_state,
@@ -122,6 +123,7 @@ class MainWindow(QMainWindow):
         self._preview_seed = random.randrange(1, 2_000_000_000)
         self._revision = 0
         self._run_revision = 0
+        self._current_run_sampled = False
         self._contigs: list[str] = []
         self._catalog_path = ""
         self._recent_actions: list[QAction] = []
@@ -155,7 +157,7 @@ class MainWindow(QMainWindow):
             self.setWindowIcon(QIcon(str(icon_path)))
 
     def _new_random_state(self) -> AppState:
-        state = AppState()
+        state = AppState(name="Random experiment")
         batch = state.new_batch("SEQ")
         batch.generate = 10
         batch.min_len = 500
@@ -164,7 +166,7 @@ class MainWindow(QMainWindow):
         return state
 
     def _new_alignment_state(self) -> AppState:
-        state = AppState(mode=MODE_ALIGNMENT)
+        state = AppState(name="Alignment experiment", mode=MODE_ALIGNMENT)
         batch = state.new_batch("chr1")
         batch.generate = 1
         batch.min_len = 100_000
@@ -186,6 +188,8 @@ class MainWindow(QMainWindow):
     def _build_actions(self) -> None:
         self.action_new = QAction("New Experiment…", self)
         self.action_new.setShortcut(QKeySequence.StandardKey.New)
+        self.action_new_random = QAction("New Random Experiment", self)
+        self.action_new_alignment = QAction("New Synthetic Alignment Experiment", self)
         self.action_open = QAction("Open Config…", self)
         self.action_open.setShortcut(QKeySequence.StandardKey.Open)
         self.action_save = QAction("Save Config", self)
@@ -198,7 +202,7 @@ class MainWindow(QMainWindow):
         self.action_validate.setShortcut(QKeySequence("Ctrl+Shift+V"))
         self.action_generate = QAction("Generate", self)
         self.action_generate.setShortcut(QKeySequence("Ctrl+Return"))
-        self.action_cancel = QAction("Cancel Generation", self)
+        self.action_cancel = QAction("Cancel", self)
         self.action_cancel.setShortcut(QKeySequence.StandardKey.Cancel)
         self.action_pin_seed = QAction("Pin Last Seed", self)
         self.action_about = QAction("About SeqModeller", self)
@@ -208,6 +212,12 @@ class MainWindow(QMainWindow):
         self.action_toggle_sidebar.setShortcut(QKeySequence("Ctrl+0"))
 
         self.action_new.triggered.connect(self._new_experiment)
+        self.action_new_random.triggered.connect(
+            lambda: self._start_new_experiment(MODE_RANDOM)
+        )
+        self.action_new_alignment.triggered.connect(
+            lambda: self._start_new_experiment(MODE_ALIGNMENT)
+        )
         self.action_open.triggered.connect(self._open_config)
         self.action_save.triggered.connect(self._save_config)
         self.action_save_as.triggered.connect(lambda: self._save_config(force_dialog=True))
@@ -225,11 +235,6 @@ class MainWindow(QMainWindow):
         toolbar.setMovable(False)
         toolbar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
         self.addToolBar(toolbar)
-        toolbar.addAction(self.action_new)
-        toolbar.addAction(self.action_open)
-        toolbar.addAction(self.action_save)
-        toolbar.addSeparator()
-
         toolbar.addWidget(QLabel("  Seed "))
         self.random_seed = QCheckBox("Random")
         self.random_seed.setChecked(True)
@@ -247,9 +252,22 @@ class MainWindow(QMainWindow):
         toolbar.addWidget(self.pin_button)
         self.last_seed_label = QLabel("")
         self.last_seed_label.setObjectName("Muted")
-        toolbar.addWidget(self.last_seed_label)
-        toolbar.addSeparator()
+        self.statusBar().addPermanentWidget(self.last_seed_label)
 
+        self.molecule_badge = QLabel("DNA")
+        badge_font = self.molecule_badge.font()
+        badge_font.setWeight(QFont.Weight.DemiBold)
+        self.molecule_badge.setFont(badge_font)
+        self.molecule_badge.setToolTip("Active molecule")
+        self.molecule_badge.setStyleSheet("QLabel { padding: 0 6px; }")
+        toolbar.addWidget(self.molecule_badge)
+        toolbar.addSeparator()
+        self.mode_badge = QLabel("Random")
+        self.mode_badge.setObjectName("Muted")
+        self.mode_badge.setToolTip("Experiment type")
+        self.mode_badge.setStyleSheet("QLabel { padding: 0 6px; }")
+        toolbar.addWidget(self.mode_badge)
+        toolbar.addSeparator()
         self.state_label = QLabel("Ready")
         self.state_label.setMinimumWidth(150)
         toolbar.addWidget(self.state_label)
@@ -290,6 +308,9 @@ class MainWindow(QMainWindow):
         file_menu.addAction(self.action_exit)
 
         experiment_menu = menu.addMenu("Experiment")
+        experiment_menu.addAction(self.action_new_random)
+        experiment_menu.addAction(self.action_new_alignment)
+        experiment_menu.addSeparator()
         experiment_menu.addAction(self.action_generate)
         experiment_menu.addAction(self.action_cancel)
         experiment_menu.addAction(self.action_validate)
@@ -309,11 +330,9 @@ class MainWindow(QMainWindow):
         layout.setSpacing(6)
         self.insight = InsightStrip()
         layout.addWidget(self.insight)
-        self.stale_banner = QLabel(
-            "Parameters changed — Generate to refresh the results."
-        )
+        self.stale_banner = QLabel("")
         self.stale_banner.setObjectName("Muted")
-        self.stale_banner.setVisible(False)
+        self.stale_banner.setFixedHeight(20)
         layout.addWidget(self.stale_banner)
 
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -340,8 +359,15 @@ class MainWindow(QMainWindow):
         self.name_edit.setPlaceholderText("Experiment name")
         self.name_edit.editingFinished.connect(self._name_changed)
         layout.addWidget(self.name_edit)
+        layout.addWidget(QLabel("Experiment type"))
+        self.mode_combo = QComboBox()
+        self.mode_combo.addItem("Random sequences", MODE_RANDOM)
+        self.mode_combo.addItem("Synthetic alignments", MODE_ALIGNMENT)
+        self.mode_combo.currentIndexChanged.connect(self._mode_combo_changed)
+        layout.addWidget(self.mode_combo)
         self.mode_label = QLabel()
         self.mode_label.setObjectName("Muted")
+        self.mode_label.setWordWrap(True)
         layout.addWidget(self.mode_label)
         layout.addWidget(QLabel("Structure"))
         self.sidebar = QListWidget()
@@ -465,6 +491,7 @@ class MainWindow(QMainWindow):
             self.name_edit,
             self.random_seed,
             self.seed_edit,
+            self.mode_combo,
         ):
             index = self.molecule_combo.findData(self.state.settings.molecule)
             self.molecule_combo.setCurrentIndex(max(0, index))
@@ -476,9 +503,21 @@ class MainWindow(QMainWindow):
             self.seed_edit.setEnabled(self.state.settings.seed is not None)
             if self.state.settings.seed is not None:
                 self.seed_edit.setText(str(self.state.settings.seed))
-        self.mode_label.setText(
-            "Synthetic alignments" if self.state.is_alignment else "Random sequences"
+            mode_index = self.mode_combo.findData(self.state.mode)
+            self.mode_combo.setCurrentIndex(max(0, mode_index))
+        self.molecule_badge.setText(self.state.settings.molecule_info.label.upper())
+        self.mode_badge.setText(
+            "Alignment" if self.state.is_alignment else "Random"
         )
+        self.mode_label.setText(
+            "Synthetic alignments: generate query sequences against a reference "
+            "genome/proteome."
+            if self.state.is_alignment
+            else "Random sequences: generate batches from a composition with "
+            "optional repeats and inserts."
+        )
+        self.stale_banner.setText("")
+        self.results.set_alignment_mode(self.state.is_alignment)
         if self.state.is_alignment and self.state.reference.source == "generate":
             self._contigs = list(self.state.reference.batches)
         self._refresh_sidebar(select)
@@ -560,40 +599,55 @@ class MainWindow(QMainWindow):
 
     def _global_changed(self, *_args) -> None:
         old_molecule = self.state.settings.molecule
-        self.state.settings.molecule = str(
-            self.molecule_combo.currentData() or "dna"
-        )
+        new_molecule = str(self.molecule_combo.currentData() or "dna")
+        molecule_changed = old_molecule != new_molecule
+        if molecule_changed and (
+            self.state.batches
+            or self.state.reference.batches
+            or self.state.groups
+            or self.result is not None
+        ):
+            molecule = get_molecule(new_molecule)
+            reply = QMessageBox.question(
+                self,
+                "Change molecule",
+                f"Changing to {molecule.label} resets every composition to a "
+                "uniform distribution over the new alphabet. Continue?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                with block_signals(self.molecule_combo):
+                    index = self.molecule_combo.findData(old_molecule)
+                    self.molecule_combo.setCurrentIndex(max(0, index))
+                return
+        self.state.settings.molecule = new_molecule
         self.state.settings.id_padding = self.id_padding.value()
         self.state.settings.seq_wrap = self.seq_wrap.value() or None
         self.state.settings.auto_preview = self.auto_preview.isChecked()
-        if old_molecule != self.state.settings.molecule:
-            self._remap_compositions()
+        if molecule_changed:
+            self._reset_compositions_for_molecule()
+            self.result = None
+            self.last_seed_label.setText("")
+            self.insight.clear("Molecule changed — generating preview…")
+            self.results.clear()
+            self.stale_banner.setText("Molecule changed — preview will update.")
             self._load_selected_editor()
+            self._molecule_badge_update()
         self._mark_changed()
 
-    def _remap_compositions(self) -> None:
+    def _molecule_badge_update(self) -> None:
+        self.molecule_badge.setText(self.state.settings.molecule_info.label.upper())
+
+    def _reset_compositions_for_molecule(self) -> None:
         molecule = self.state.settings.molecule_info
-        allowed = molecule.allowed
+        composition = molecule.default_composition()
         for batch in list(self.state.batches.values()) + list(
             self.state.reference.batches.values()
         ):
-            composition = {
-                symbol: weight
-                for symbol, weight in batch.composition.items()
-                if symbol in allowed and weight > 0
-            }
-            if not composition:
-                composition = molecule.default_composition()
-            batch.composition = composition
+            batch.composition = dict(composition)
         for group in self.state.groups:
-            composition = {
-                symbol: weight
-                for symbol, weight in group.composition.items()
-                if symbol in allowed and weight > 0
-            }
-            if not composition:
-                composition = molecule.default_composition()
-            group.composition = composition
+            group.composition = dict(composition)
 
     def _on_editor_changed(self) -> None:
         self._update_sidebar_labels()
@@ -632,8 +686,17 @@ class MainWindow(QMainWindow):
         self.state.dirty = True
         self.insight.set_stale(True)
         self.state_label.setText("Out of date")
+        if self._running and self._current_run_sampled and self._cancel_event is not None:
+            self._cancel_event.set()
+            self.state_label.setText("Updating preview…")
         if self.result is not None:
-            self.stale_banner.setVisible(True)
+            self.stale_banner.setText(
+                "Parameters changed — Generate to refresh the results."
+            )
+        elif self.state.settings.auto_preview:
+            self.stale_banner.setText("Updating preview…")
+        else:
+            self.stale_banner.setText("Ready to generate.")
         self._update_actions()
         self._update_title()
         self._draft_timer.start(500)
@@ -809,9 +872,12 @@ class MainWindow(QMainWindow):
     def _start_run(self, sampled: bool) -> None:
         if self._running:
             return
+        self._preview_timer.stop()
         self._running = True
         self._stale = False
+        self._current_run_sampled = sampled
         self._run_revision = self._revision
+        self.stale_banner.setText("")
         self.state_label.setText("Generating preview…" if sampled else "Generating…")
         self._update_actions()
         state = copy.deepcopy(self.state)
@@ -841,8 +907,15 @@ class MainWindow(QMainWindow):
             self.state_label.setText("Cancelling…")
 
     def _on_run_finished(self, result) -> None:
+        if self._run_revision != self._revision:
+            self._stale = True
+            self.state_label.setText("Out of date")
+            self.stale_banner.setText(
+                "Parameters changed while running — discarding the outdated result."
+            )
+            return
         self.result = result
-        self._stale = self._run_revision != self._revision
+        self._stale = False
         self.last_seed_label.setText(f"Last seed: {result.seed}")
         if self._stale:
             self.state_label.setText("Result out of date")
@@ -853,7 +926,7 @@ class MainWindow(QMainWindow):
         self.insight.set_result(result)
         self.insight.set_stale(self._stale)
         self.results.set_result(result)
-        self.stale_banner.setVisible(self._stale)
+        self.stale_banner.setText("")
         self.statusBar().showMessage(
             f"{'Preview' if result.sampled else 'Generation'} complete · seed {result.seed}"
         )
@@ -872,6 +945,7 @@ class MainWindow(QMainWindow):
         self._thread = None
         self._worker = None
         self._cancel_event = None
+        self._current_run_sampled = False
         self._update_actions()
         if self.state.settings.auto_preview and self._stale:
             self._preview_timer.start(350)
@@ -937,6 +1011,62 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     # Config files
     # ------------------------------------------------------------------
+    def _sync_mode_combo(self) -> None:
+        with block_signals(self.mode_combo):
+            index = self.mode_combo.findData(self.state.mode)
+            self.mode_combo.setCurrentIndex(max(0, index))
+
+    def _mode_combo_changed(self, *_args) -> None:
+        mode = str(self.mode_combo.currentData() or MODE_RANDOM)
+        if mode == self.state.mode:
+            return
+        self._start_new_experiment(mode, force=False)
+
+    def _start_new_experiment(self, mode: str, *, force: bool = True) -> None:
+        if mode == self.state.mode and not force:
+            return
+        has_content = bool(
+            self.state.batches
+            or self.state.reference.batches
+            or self.state.groups
+            or self.state.dirty
+            or self.result is not None
+        )
+        if has_content:
+            label = (
+                "synthetic alignment"
+                if mode == MODE_ALIGNMENT
+                else "random sequence"
+            )
+            reply = QMessageBox.question(
+                self,
+                "Start new experiment",
+                f"Start a new {label} experiment? The current experiment will be replaced.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                self._sync_mode_combo()
+                return
+        settings = copy.deepcopy(self.state.settings)
+        new_state = (
+            self._new_alignment_state() if mode == MODE_ALIGNMENT else self._new_random_state()
+        )
+        new_state.settings = settings
+        self.state = new_state
+        self._reset_compositions_for_molecule()
+        self.result = None
+        self._stale = True
+        self._revision += 1
+        self._preview_seed = random.randrange(1, 2_000_000_000)
+        self.last_seed_label.setText("")
+        self.insight.clear("Generate a preview to explore results.")
+        self.results.clear()
+        self.stale_banner.setText("")
+        self._refresh_all()
+        if self.state.settings.auto_preview:
+            self._preview_timer.start(300)
+
     def _new_experiment(self) -> None:
         item, accepted = QInputDialog.getItem(
             self,
@@ -948,18 +1078,10 @@ class MainWindow(QMainWindow):
         )
         if not accepted:
             return
-        if not self._confirm_discard():
-            return
-        self.state = (
-            self._new_alignment_state()
-            if item == "Synthetic alignments"
-            else self._new_random_state()
+        self._start_new_experiment(
+            MODE_ALIGNMENT if item == "Synthetic alignments" else MODE_RANDOM,
+            force=True,
         )
-        self.result = None
-        self.insight.set_stale(True)
-        self.stale_banner.setVisible(False)
-        self.results.clear()
-        self._refresh_all()
 
     def _open_config(self) -> None:
         if not self._confirm_discard():
@@ -1006,8 +1128,9 @@ class MainWindow(QMainWindow):
         self.session.add_recent(path)
         self._update_recent_menu()
         self.result = None
-        self.insight.set_stale(True)
-        self.stale_banner.setVisible(False)
+        self.last_seed_label.setText("")
+        self.insight.clear("Generate a preview to explore results.")
+        self.stale_banner.setText("")
         self.results.clear()
         self._refresh_all()
         self.statusBar().showMessage(f"Opened {path}")

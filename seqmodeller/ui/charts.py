@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 from PyQt6.QtCore import QRectF, Qt
-from PyQt6.QtGui import QColor, QFont, QPainter
-from PyQt6.QtWidgets import QFrame, QLabel, QVBoxLayout, QWidget
+from PyQt6.QtGui import QColor, QFont, QFontMetrics, QPainter
+from PyQt6.QtWidgets import QFrame, QLabel, QSizePolicy, QVBoxLayout, QWidget
 
 from ..domain.results import RunResult
 
@@ -37,7 +37,7 @@ class CompositionBar(QWidget):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self._composition: dict[str, float] = {}
-        self.setMinimumHeight(26)
+        self.setMinimumHeight(30)
         self.setAccessibleName("Sequence composition")
 
     def set_composition(self, composition: dict[str, float]) -> None:
@@ -46,7 +46,7 @@ class CompositionBar(QWidget):
         parts = ", ".join(
             f"{symbol} {value / total:.0%}" for symbol, value in self._composition.items()
         )
-        self.setAccessibleDescription(f"Composition: {parts}")
+        self.setAccessibleDescription(f"Composition: {parts}" if parts else "No data")
         self.update()
 
     def paintEvent(self, event) -> None:
@@ -83,6 +83,7 @@ class MiniBars(QWidget):
         self._data = data
         self.setAccessibleDescription(
             "; ".join(f"{label}: {value:.2f}" for label, value, _color in data)
+            or "No data"
         )
         self.update()
 
@@ -100,17 +101,24 @@ class MiniBars(QWidget):
         font = QFont(self.font())
         font.setPointSizeF(max(7.0, font.pointSizeF() - 1))
         painter.setFont(font)
-        label_width = 46.0
-        value_width = 34.0
+        metrics = QFontMetrics(font)
+        label_width = min(
+            max(46.0, max(metrics.horizontalAdvance(label) for label, _v, _c in self._data) + 8),
+            max(46.0, rect.width() * 0.45),
+        )
+        value_width = 38.0
         bar_left = rect.left() + label_width
         bar_width = max(1.0, rect.width() - label_width - value_width - 6)
         for index, (label, value, color) in enumerate(self._data):
             y = rect.top() + index * row_height
             painter.setPen(self.palette().text().color())
+            elided = metrics.elidedText(
+                label, Qt.TextElideMode.ElideRight, max(10, int(label_width - 6))
+            )
             painter.drawText(
-                QRectF(rect.left(), y, label_width - 4, row_height),
+                QRectF(rect.left(), y, label_width - 6, row_height),
                 Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
-                label,
+                elided,
             )
             painter.fillRect(
                 QRectF(bar_left, y + 2, bar_width * value / max_value, row_height - 4),
@@ -136,6 +144,8 @@ class MiniHistogram(QWidget):
             self.setAccessibleDescription(
                 f"{len(values)} sequences; min {min(values)}, max {max(values)}"
             )
+        else:
+            self.setAccessibleDescription("No data")
         self.update()
 
     def paintEvent(self, event) -> None:
@@ -171,31 +181,30 @@ class MiniHistogram(QWidget):
 
 
 class InsightCard(QFrame):
-    def __init__(self, title: str, parent=None) -> None:
+    def __init__(self, title: str, chart: QWidget, parent=None) -> None:
         super().__init__(parent)
         self.setObjectName("InsightCard")
         self.setFrameShape(QFrame.Shape.StyledPanel)
-        self.setMinimumWidth(180)
+        self.setMinimumWidth(170)
+        self.setFixedHeight(116)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(10, 8, 10, 8)
-        layout.setSpacing(4)
+        layout.setSpacing(3)
         self.title = QLabel(title)
         self.title.setObjectName("Muted")
+        self.title.setFixedHeight(16)
         self.value = QLabel("—")
+        self.value.setFixedHeight(26)
         font = self.value.font()
         font.setPointSizeF(font.pointSizeF() + 4)
         font.setWeight(QFont.Weight.DemiBold)
         self.value.setFont(font)
-        self.chart = QWidget()
+        self.chart = chart
+        self.chart.setFixedHeight(52)
         layout.addWidget(self.title)
         layout.addWidget(self.value)
         layout.addWidget(self.chart, 1)
-
-    def set_chart(self, chart: QWidget) -> None:
-        layout = self.layout()
-        layout.replaceWidget(self.chart, chart)
-        self.chart.deleteLater()
-        self.chart = chart
 
 
 class InsightStrip(QWidget):
@@ -206,80 +215,74 @@ class InsightStrip(QWidget):
         layout = QHBoxLayout(self)
         layout.setContentsMargins(8, 4, 8, 4)
         layout.setSpacing(8)
-        self.composition = InsightCard("Composition")
-        self.composition.chart = CompositionBar()
-        self.lengths = InsightCard("Lengths")
-        self.lengths.chart = MiniHistogram()
-        self.quality = InsightCard("Quality")
-        self.quality.chart = MiniBars()
-        self.groups = InsightCard("Groups")
-        self.groups.chart = MiniBars()
+        self.composition = InsightCard("Composition", CompositionBar())
+        self.lengths = InsightCard("Lengths", MiniHistogram())
+        self.quality = InsightCard("Quality", MiniBars())
+        self.groups = InsightCard("Groups", MiniBars())
         for card in (self.composition, self.lengths, self.quality, self.groups):
-            card.layout().addWidget(card.chart)
             layout.addWidget(card, 1)
-        self.setMinimumHeight(112)
+        self.setFixedHeight(126)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.setAccessibleName("Generation insight")
         self._stale = False
 
     def set_stale(self, stale: bool) -> None:
         self._stale = stale
-        suffix = " (out of date)" if stale else ""
-        for card in (self.composition, self.lengths, self.quality, self.groups):
-            card.setAccessibleDescription(card.accessibleDescription() + suffix)
+        self.setAccessibleDescription(
+            "Generation insight (out of date)" if stale else "Generation insight"
+        )
+
+    def clear(self, message: str = "No data") -> None:
+        self.quality.title.setText("Quality")
+        self.groups.title.setText("Groups")
+        self.composition.value.setText("—")
+        self.lengths.value.setText("—")
+        self.quality.value.setText("—")
+        self.groups.value.setText("—")
+        self.composition.chart.set_composition({})
+        self.lengths.chart.set_values([])
+        self.quality.chart.set_data([])
+        self.groups.chart.set_data([])
+        self.setAccessibleDescription(message)
 
     def set_result(self, result: RunResult) -> None:
         summary = result.summary
         self.composition.value.setText(f"{summary.total_sequences} seq")
-        composition = CompositionBar()
-        composition.set_composition(summary.composition)
-        self._replace_chart(self.composition, composition)
+        self.composition.chart.set_composition(summary.composition)
 
-        histogram = MiniHistogram()
-        histogram.set_values([sequence.length for sequence in result.sequences])
         self.lengths.value.setText(f"{summary.mean_length:.0f} bp")
-        self._replace_chart(self.lengths, histogram)
+        self.lengths.chart.set_values([sequence.length for sequence in result.sequences])
 
         if result.is_alignment and result.alignment_report and result.alignment_report.groups:
             groups = result.alignment_report.groups
             mean_identity = sum(group.identity_observed for group in groups) / len(groups)
             mean_gap = sum(group.gap_rate_observed for group in groups) / len(groups)
-            bars = MiniBars()
-            bars.set_data(
+            self.quality.title.setText("Identity / gaps")
+            self.quality.value.setText(f"{mean_identity:.1%}")
+            self.quality.chart.set_data(
                 [
                     ("identity", mean_identity, DATA_COLORS["observed"]),
                     ("gaps", mean_gap, DATA_COLORS["gap"]),
                 ]
             )
-            self.quality.title.setText("Identity / gaps")
-            self.quality.value.setText(f"{mean_identity:.1%}")
-            self._replace_chart(self.quality, bars)
-            group_bars = MiniBars()
-            group_bars.set_data(
+            self.groups.title.setText("Sequences per group")
+            self.groups.value.setText(f"{len(groups)} group" + ("s" if len(groups) != 1 else ""))
+            self.groups.chart.set_data(
                 [
-                    (
-                        group.group_id,
-                        float(group.sequence_count),
-                        DATA_COLORS["accent"],
-                    )
+                    (group.group_id, float(group.sequence_count), DATA_COLORS["accent"])
                     for group in groups[:6]
                 ]
             )
-            self.groups.title.setText("Sequences per group")
-            self.groups.value.setText(f"{len(groups)} groups")
-            self._replace_chart(self.groups, group_bars)
         else:
             gc = summary.gc or 0.0
-            bars = MiniBars()
-            bars.set_data(
-                [
-                    ("GC", gc, DATA_COLORS["observed"]),
-                    ("ambiguous", summary.ambiguous_fraction, DATA_COLORS["gap"]),
-                ]
-            )
             self.quality.title.setText("GC / ambiguous")
             self.quality.value.setText(f"{gc:.1%} GC")
-            self._replace_chart(self.quality, bars)
-            batch_bars = MiniBars()
+            self.quality.chart.set_data(
+                [
+                    ("GC", gc, DATA_COLORS["observed"]),
+                    ("Amb.", summary.ambiguous_fraction, DATA_COLORS["gap"]),
+                ]
+            )
             counts = (
                 [
                     (batch.base_id, float(batch.sequence_num), DATA_COLORS["accent"])
@@ -288,12 +291,5 @@ class InsightStrip(QWidget):
                 or [("all", float(summary.total_sequences), DATA_COLORS["accent"])]
             )
             self.groups.title.setText("Sequences per batch")
-            self.groups.value.setText(f"{len(counts)} batches")
-            self._replace_chart(self.groups, batch_bars)
-            batch_bars.set_data(counts)
-
-    def _replace_chart(self, card: InsightCard, chart: QWidget) -> None:
-        layout = card.layout()
-        layout.replaceWidget(card.chart, chart)
-        card.chart.deleteLater()
-        card.chart = chart
+            self.groups.value.setText(f"{len(counts)} batch" + ("es" if len(counts) != 1 else ""))
+            self.groups.chart.set_data(counts)

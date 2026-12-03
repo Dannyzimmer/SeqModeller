@@ -16,7 +16,7 @@ synthetic DNA, RNA and protein sequences. It is a PyQt6 frontend for the
   genome/proteome, with groups, loci, identity, gaps and variable positions.
 - Inspect results immediately: the app generates into an internal cache, not
   into a user-selected output folder.
-- Explore compact, always-visible charts and a detailed **Charts & Stats** view.
+- Explore compact, always-visible charts and a detailed **Charts** view with statistics.
 - Inspect real gapped alignments, including the reference row, mismatches and
   gaps, in the **Alignments** tab.
 - Export only when the experiment is ready: FASTA, report, aligned FASTA per
@@ -63,18 +63,20 @@ seqmodeller
 
 ## Workflow
 
-1. Create a **Random sequences** or **Synthetic alignments** experiment.
+1. Choose **Random sequences** or **Synthetic alignments** in the **Experiment type** selector.
 2. Edit parameters in the left editor.
 3. The app runs a **sampled live preview** automatically. The preview is marked
    with a `Preview` badge and is not exportable.
 4. Press **Generate** (`Ctrl/Cmd+Enter`) for a full run.
-5. Explore **Overview**, **Charts & Stats**, **Sequences** and, for alignments,
+5. Explore **Overview**, **Charts**, **Sequences** and, for alignments,
    **Alignments**.
 6. Edit again. Results are marked **out of date** until the next generation.
 7. Press **Export…** to write the final artifacts.
 
+Changing the molecule resets every composition to a uniform distribution over
+the new alphabet, so RNA and protein experiments start with the correct symbols.
 The seed can stay random or be fixed. After a run, the resolved seed is shown in
-the toolbar and can be pinned for reproducible follow-up runs.
+the toolbar and status bar and can be pinned for reproducible follow-up runs.
 
 ## Random sequence configuration
 
@@ -175,8 +177,10 @@ it in a real alignment viewer:
 - Insertions appear as extra columns; deletions appear as `-`.
 - Mismatches are marked with a red underline in addition to color.
 - Compressed conservation overview with a draggable viewport.
-- Adjustable column width and “Go to position”.
+- Adjustable column width, “Go to position” and motif search.
 - Copy the current aligned FASTA to the clipboard.
+- The **Alignments** tab is shown only for synthetic-alignment experiments; in
+  random mode it is hidden instead of appearing disabled.
 
 ## Export
 
