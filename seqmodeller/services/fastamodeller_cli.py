@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 from importlib import metadata, util
 from pathlib import Path
@@ -25,6 +26,7 @@ from .files import atomic_write_json, atomic_write_text
 from .generator import GenerationOutcome, GenerationRequest
 
 _SEED_PATTERN = re.compile(r"^Seed:\s*(\d+)\s*$", re.MULTILINE)
+ProgressCallback = Callable[[int, int, str], None]
 
 
 @dataclass(frozen=True)
@@ -60,16 +62,16 @@ class FastamodellerCli:
         if version == "unknown":
             raise GeneratorUnavailable(
                 "The fastamodeller command line tool could not be executed.\n"
-                "Install it with: pip install 'fastamodeller>=1.3.0'"
+                "Install it with: pip install 'fastamodeller>=1.4.0'"
             )
         try:
             parts = tuple(int(part) for part in version.split(".")[:2])
         except ValueError:
             parts = (0, 0)
-        if parts < (1, 3):
+        if parts < (1, 4):
             raise GeneratorUnavailable(
-                f"SeqModeller requires fastamodeller 1.3.0 or newer (found {version}).\n"
-                "Install it with: pip install 'fastamodeller>=1.3.0'"
+                f"SeqModeller requires fastamodeller 1.4.0 or newer (found {version}).\n"
+                "Install it with: pip install 'fastamodeller>=1.4.0'"
             )
 
     def version(self) -> str:
@@ -119,6 +121,7 @@ class FastamodellerCli:
         self,
         request: GenerationRequest,
         cancel_event: threading.Event | None = None,
+        progress_callback: ProgressCallback | None = None,
     ) -> GenerationOutcome:
         config = json.loads(json.dumps(request.config))
         seed = request.seed
@@ -144,10 +147,14 @@ class FastamodellerCli:
             command.extend(["-r", str(request.report_path)])
         elif request.report_path is not None:
             command.append("--only-report")
+        if progress_callback is not None:
+            command.append("--progress")
         if seed is not None:
             command.extend(["-s", str(seed)])
 
-        outcome = self._run_generation(command, config, cancel_event)
+        outcome = self._run_generation(
+            command, config, cancel_event, progress_callback
+        )
         resolved_seed = self._extract_seed(outcome.stderr, seed)
         if request.report_path is not None and request.fasta_path is None:
             atomic_write_text(request.report_path, outcome.details["stdout"])
@@ -206,6 +213,7 @@ class FastamodellerCli:
         genome_output: Path | None = None,
         seed: int | None = None,
         cancel_event: threading.Event | None = None,
+        progress_callback: ProgressCallback | None = None,
     ) -> AlignmentRunOutcome:
         workspace = Path(workspace)
         queries_path = workspace / "queries.fasta"
@@ -228,10 +236,14 @@ class FastamodellerCli:
             command.extend(["--genome-input", str(genome_input)])
         elif genome_output is not None:
             command.extend(["--genome-out", str(genome_output)])
+        if progress_callback is not None:
+            command.append("--progress")
         if seed is not None:
             command.extend(["-s", str(seed)])
 
-        outcome = self._run_generation(command, config, cancel_event)
+        outcome = self._run_generation(
+            command, config, cancel_event, progress_callback
+        )
         resolved_seed = self._extract_seed(outcome.stderr, seed)
         return AlignmentRunOutcome(
             seed=resolved_seed,
@@ -247,6 +259,7 @@ class FastamodellerCli:
         command: list[str],
         config: dict,
         cancel_event: threading.Event | None,
+        progress_callback: ProgressCallback | None = None,
     ) -> GenerationOutcome:
         if cancel_event is not None and cancel_event.is_set():
             raise GenerationCancelled("Generation cancelled")
@@ -258,6 +271,7 @@ class FastamodellerCli:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                bufsize=1,
             )
         except OSError as exc:
             raise GeneratorUnavailable(f"Could not run fastamodeller: {exc}") from exc
@@ -276,32 +290,64 @@ class FastamodellerCli:
             watcher = threading.Thread(target=watch, daemon=True)
             watcher.start()
 
+        stdout_chunks: list[str] = []
+
+        def read_stdout() -> None:
+            if process.stdout is not None:
+                stdout_chunks.append(process.stdout.read())
+
+        stdout_thread = threading.Thread(target=read_stdout, daemon=True)
+        stdout_thread.start()
+        stderr_lines: list[str] = []
+        phase = ""
         try:
-            stdout, stderr = process.communicate(
-                input=json.dumps(config), timeout=self._timeout
-            )
-        except subprocess.TimeoutExpired as exc:
-            process.kill()
-            process.communicate()
-            raise GenerationError("fastamodeller generation timed out") from exc
+            if process.stdin is not None:
+                process.stdin.write(json.dumps(config))
+                process.stdin.close()
+            if process.stderr is not None:
+                for line in process.stderr:
+                    stderr_lines.append(line)
+                    stripped = line.rstrip("\n")
+                    if stripped.startswith("PHASE\t"):
+                        phase = stripped.split("\t", 1)[1]
+                        if progress_callback is not None:
+                            progress_callback(0, 0, phase)
+                    elif stripped.startswith("PROGRESS\t"):
+                        parts = stripped.split("\t")
+                        if len(parts) >= 3:
+                            try:
+                                done = int(parts[1])
+                                total = int(parts[2])
+                            except ValueError:
+                                continue
+                            if progress_callback is not None:
+                                progress_callback(done, total, phase)
+            process.wait()
+        except OSError as exc:
+            raise GeneratorUnavailable(
+                f"Could not communicate with fastamodeller: {exc}"
+            ) from exc
         finally:
             if watcher_stop is not None:
                 watcher_stop.set()
             if watcher is not None:
                 watcher.join(timeout=1)
+            stdout_thread.join(timeout=2)
 
         if cancel_event is not None and cancel_event.is_set():
             raise GenerationCancelled("Generation cancelled")
+        stderr = "".join(stderr_lines)
+        stdout = "".join(stdout_chunks)
         if process.returncode != 0:
-            message = (stderr or stdout or "").strip()
+            message = self._clean_error(stderr)
             if not message:
                 message = f"fastamodeller exited with code {process.returncode}"
             raise GenerationError(message)
 
         return GenerationOutcome(
             seed=None,
-            stderr=stderr or "",
-            details={"stdout": stdout or ""},
+            stderr=stderr,
+            details={"stdout": stdout},
         )
 
     def _resolve_command(self) -> list[str]:
@@ -334,6 +380,15 @@ class FastamodellerCli:
             "The fastamodeller command line tool was not found.\n"
             "Install it with: pip install fastamodeller==1.3.0"
         )
+
+    @staticmethod
+    def _clean_error(stderr: str) -> str:
+        lines = [
+            line
+            for line in stderr.splitlines()
+            if not line.startswith(("PHASE\t", "PROGRESS\t"))
+        ]
+        return "\n".join(lines).strip()
 
     @staticmethod
     def _extract_seed(stderr: str, fallback: int | None) -> int | None:

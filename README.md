@@ -27,7 +27,7 @@ synthetic DNA, RNA and protein sequences. It is a PyQt6 frontend for the
 
 - Python 3.10 or newer.
 - PyQt6.
-- `fastamodeller>=1.3.0`.
+- `fastamodeller>=1.4.0`.
 
 ## Installation
 
@@ -76,11 +76,17 @@ seqmodeller
 Changing the molecule resets every composition to a uniform distribution over
 the new alphabet, so RNA and protein experiments start with the correct symbols.
 Every generation parameter has an English tooltip and an information button.
-Hovering an information button for half a second shows a wrapped hint with a
-title and the full description, without opening a dialog. Related values such as
-minimum and maximum lengths or locus bounds share a row to keep the form compact.
-The seed can stay random or be fixed. After a run, the resolved seed is shown in
-the toolbar and status bar and can be pinned for reproducible follow-up runs.
+Hovering either one for half a second shows a wrapped hint with a title and the
+full description, without opening a dialog. Native tooltips are suppressed while
+the custom hint is visible. Related values such as minimum and maximum lengths or
+locus bounds share a row to keep the form compact.
+
+While a generation is running, a floating progress card shows the current phase,
+the completed/total sequence count, elapsed time and a prominent **Cancel
+generation** button. Closing the application while a run is active asks whether
+to cancel it and exit. The seed can stay random or be fixed; after a run, the
+resolved seed is shown in the toolbar and status bar and can be pinned for
+reproducible follow-up runs.
 
 ## Random sequence configuration
 
@@ -253,7 +259,7 @@ seqmodeller/
     validation.py             # pure validation rules
     results.py                # run results and report models
   services/
-    fastamodeller_cli.py      # subprocess adapter for fastamodeller 1.3+
+    fastamodeller_cli.py      # subprocess adapter for fastamodeller 1.4+
     run_service.py            # run orchestration
     workspace.py              # temporary runs and reference cache
     report_parser.py          # random and alignment report parsers

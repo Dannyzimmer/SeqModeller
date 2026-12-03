@@ -41,3 +41,19 @@ def test_info_button_uses_half_second_hint(qapp):
 
     assert HintPopup._current is not None
     HintPopup.hide_current()
+
+
+def test_generation_progress_overlay(qapp):
+    from seqmodeller.ui.widgets import GenerationProgressOverlay
+
+    overlay = GenerationProgressOverlay()
+    overlay.start("Test run")
+    overlay.set_progress(3, 10, "generating_queries")
+    assert overlay.bar.maximum() == 10
+    assert overlay.bar.value() == 3
+    assert "3 of 10" in overlay.phase.text()
+    calls = []
+    overlay.cancel_requested.connect(lambda: calls.append(True))
+    overlay.cancel.click()
+    assert calls == [True]
+    overlay.finish()

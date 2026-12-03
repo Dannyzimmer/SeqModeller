@@ -130,3 +130,28 @@ def test_alignment_preview_limit_is_ten():
     }
     sampled = _sampled_alignment_config(config)
     assert sampled["groups"][0]["count"] == 10
+
+
+def test_run_service_reports_progress(tmp_path):
+    service = RunService(FastamodellerCli(), WorkspaceManager(tmp_path / "cache"))
+    events = []
+    service.run(
+        make_random_state(),
+        sampled=False,
+        progress_callback=lambda done, total, phase: events.append((done, total, phase)),
+    )
+    assert events
+    assert events[-1][0] == events[-1][1] == 3
+
+    alignment_events = []
+    service.run(
+        make_alignment_state(),
+        sampled=False,
+        progress_callback=lambda done, total, phase: alignment_events.append(
+            (done, total, phase)
+        ),
+    )
+    phases = {phase for _done, _total, phase in alignment_events}
+    assert "preparing_reference" in phases
+    assert "generating_queries" in phases
+    assert alignment_events[-1][0] == alignment_events[-1][1] == 2

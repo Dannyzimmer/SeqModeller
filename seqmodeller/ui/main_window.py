@@ -25,7 +25,6 @@ from PyQt6.QtWidgets import (
     QListWidgetItem,
     QMainWindow,
     QMessageBox,
-    QProgressBar,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -50,7 +49,7 @@ from ..domain.serialization import (
     state_to_document,
 )
 from ..domain.validation import format_issues, has_errors, validate_experiment
-from ..errors import ConfigFormatError, OutputError, SeqModellerError
+from ..errors import ConfigFormatError, GenerationCancelled, OutputError, SeqModellerError
 from ..paths import app_data_dir, app_version, resource_path
 from ..services.exporter import ExportService
 from ..services.files import atomic_write_json, read_json
@@ -62,6 +61,7 @@ from .editors import BatchEditor, GroupEditor, ReferenceEditor
 from .help import GLOBAL_HELP
 from .results import ResultsPanel
 from .widgets import (
+    GenerationProgressOverlay,
     InfoButton,
     StatusChip,
     add_help_fields_row,
@@ -76,6 +76,7 @@ class RunWorker(QObject):
     finished = pyqtSignal(object)
     failed = pyqtSignal(str)
     cancelled = pyqtSignal()
+    progress = pyqtSignal(int, int, str)
 
     def __init__(
         self,
@@ -93,13 +94,21 @@ class RunWorker(QObject):
         self._cancel_event = cancel_event
 
     def run(self) -> None:
+        def report_progress(done: int, total: int, phase: str) -> None:
+            self.progress.emit(done, total, phase)
+
         try:
             result = self._service.run(
                 self._state,
                 sampled=self._sampled,
                 preview_seed=self._preview_seed,
                 cancel_event=self._cancel_event,
+                progress_callback=report_progress,
             )
+        except GenerationCancelled:
+            self.cancelled.emit()
+        except SeqModellerError as exc:
+            self.failed.emit(str(exc))
         except Exception as exc:  # defensive process boundary
             self.failed.emit(str(exc))
         else:
@@ -142,6 +151,10 @@ class MainWindow(QMainWindow):
         self._build_toolbar()
         self._build_menus()
         self._build_central()
+        self.progress_overlay = GenerationProgressOverlay(self.centralWidget())
+        self.progress_overlay.cancel_requested.connect(self._cancel_run)
+        self._position_progress_overlay()
+        self._pending_close = False
         self._connect_editors()
         self._preview_timer = QTimer(self)
         self._preview_timer.setSingleShot(True)
@@ -295,11 +308,6 @@ class MainWindow(QMainWindow):
         self.validate_button.setToolTip("Check the configuration with the GUI and fastamodeller validators.")
         self.validate_button.clicked.connect(self.action_validate.trigger)
         toolbar.addWidget(self.validate_button)
-        self.cancel_button = QPushButton("Cancel")
-        self.cancel_button.setToolTip("Cancel the running generation.")
-        self.cancel_button.clicked.connect(self.action_cancel.trigger)
-        self.cancel_button.setVisible(False)
-        toolbar.addWidget(self.cancel_button)
         self.generate_button = QPushButton("Generate")
         self.generate_button.setToolTip("Run the full generation with the current parameters.")
         self.generate_button.clicked.connect(self.action_generate.trigger)
@@ -309,12 +317,6 @@ class MainWindow(QMainWindow):
         self.export_button.setToolTip("Export a completed full run.")
         self.export_button.clicked.connect(self.action_export.trigger)
         toolbar.addWidget(self.export_button)
-
-        self.progress = QProgressBar()
-        self.progress.setRange(0, 0)
-        self.progress.setFixedWidth(90)
-        self.progress.setVisible(False)
-        toolbar.addWidget(self.progress)
 
     def _build_menus(self) -> None:
         menu = self.menuBar()
@@ -747,8 +749,6 @@ class MainWindow(QMainWindow):
         self.action_cancel.setEnabled(self._running)
         self.generate_button.setEnabled(not self._running)
         self.validate_button.setEnabled(not self._running)
-        self.cancel_button.setVisible(self._running)
-        self.cancel_button.setEnabled(self._running)
         export_enabled = (
             self.result is not None
             and not self.result.sampled
@@ -758,10 +758,6 @@ class MainWindow(QMainWindow):
         self.action_export.setEnabled(export_enabled)
         self.export_button.setEnabled(export_enabled)
         self.pin_button.setEnabled(self.result is not None)
-        if self._running:
-            self.progress.setVisible(True)
-        else:
-            self.progress.setVisible(False)
 
     # ------------------------------------------------------------------
     # Sidebar operations
@@ -917,6 +913,9 @@ class MainWindow(QMainWindow):
         self._run_revision = self._revision
         self.stale_banner.setText("")
         self.state_label.setText("Generating preview…" if sampled else "Generating…")
+        self.progress_overlay.start(
+            "Generating preview" if sampled else "Generating full run"
+        )
         self._update_actions()
         state = copy.deepcopy(self.state)
         self._cancel_event = threading.Event()
@@ -928,6 +927,7 @@ class MainWindow(QMainWindow):
         )
         self._worker.moveToThread(self._thread)
         self._thread.started.connect(self._worker.run)
+        self._worker.progress.connect(self._on_progress)
         self._worker.finished.connect(self._on_run_finished)
         self._worker.failed.connect(self._on_run_failed)
         self._worker.cancelled.connect(self._on_run_cancelled)
@@ -943,6 +943,12 @@ class MainWindow(QMainWindow):
         if self._cancel_event is not None:
             self._cancel_event.set()
             self.state_label.setText("Cancelling…")
+            self.progress_overlay.set_cancelling()
+
+    def _on_progress(self, done: int, total: int, phase: str) -> None:
+        if self._cancel_event is not None and self._cancel_event.is_set():
+            return
+        self.progress_overlay.set_progress(done, total, phase)
 
     def _on_run_finished(self, result) -> None:
         if self._run_revision != self._revision:
@@ -965,6 +971,7 @@ class MainWindow(QMainWindow):
         self.insight.set_stale(self._stale)
         self.results.set_result(result)
         self.stale_banner.setText("")
+        self.progress_overlay.finish()
         self.statusBar().showMessage(
             f"{'Preview' if result.sampled else 'Generation'} complete · seed {result.seed}"
         )
@@ -973,10 +980,12 @@ class MainWindow(QMainWindow):
 
     def _on_run_failed(self, message: str) -> None:
         self.state_label.setText("Generation failed")
+        self.progress_overlay.finish()
         self._show_error(message)
 
     def _on_run_cancelled(self) -> None:
         self.state_label.setText("Cancelled")
+        self.progress_overlay.finish()
 
     def _on_thread_finished(self) -> None:
         self._running = False
@@ -985,6 +994,11 @@ class MainWindow(QMainWindow):
         self._cancel_event = None
         self._current_run_sampled = False
         self._update_actions()
+        self.progress_overlay.finish()
+        if self._pending_close:
+            self._pending_close = False
+            QTimer.singleShot(0, self.close)
+            return
         if self.state.settings.auto_preview and self._stale:
             self._preview_timer.start(350)
 
@@ -1241,9 +1255,35 @@ class MainWindow(QMainWindow):
     def _warn(self, message: str) -> None:
         QMessageBox.warning(self, "Warning", message)
 
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._position_progress_overlay()
+
+    def _position_progress_overlay(self) -> None:
+        if not hasattr(self, "progress_overlay"):
+            return
+        central = self.centralWidget()
+        if central is None:
+            return
+        x = max(8, central.width() - self.progress_overlay.width() - 16)
+        y = self.insight.height() + self.stale_banner.height() + 12
+        self.progress_overlay.move(x, y)
+        self.progress_overlay.raise_()
+
     def closeEvent(self, event) -> None:
         if self._running:
-            self._warn("Cancel the running generation before closing")
+            reply = QMessageBox.question(
+                self,
+                "Generation in progress",
+                "A generation is running. Cancel it and exit?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                event.ignore()
+                return
+            self._pending_close = True
+            self._cancel_run()
             event.ignore()
             return
         if not self._confirm_discard():

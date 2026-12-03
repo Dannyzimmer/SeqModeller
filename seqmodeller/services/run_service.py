@@ -11,7 +11,7 @@ from ..domain.models import MODE_ALIGNMENT, AppState
 from ..domain.results import RunResult
 from ..domain.serialization import state_to_alignment_config, state_to_config
 from .analytics import index_fasta
-from .fastamodeller_cli import FastamodellerCli
+from .fastamodeller_cli import FastamodellerCli, ProgressCallback
 from .generator import GenerationRequest
 from .report_parser import parse_alignment_report, parse_random_report
 from .workspace import WorkspaceManager
@@ -61,6 +61,7 @@ class RunService:
         sampled: bool = False,
         preview_seed: int | None = None,
         cancel_event: threading.Event | None = None,
+        progress_callback: ProgressCallback | None = None,
     ) -> RunResult:
         seed = state.settings.seed
         if seed is None:
@@ -71,12 +72,14 @@ class RunService:
                 seed=seed,
                 sampled=sampled,
                 cancel_event=cancel_event,
+                progress_callback=progress_callback,
             )
         return self._run_random(
             state,
             seed=seed,
             sampled=sampled,
             cancel_event=cancel_event,
+            progress_callback=progress_callback,
         )
 
     def _run_random(
@@ -86,6 +89,7 @@ class RunService:
         seed: int,
         sampled: bool,
         cancel_event: threading.Event | None,
+        progress_callback: ProgressCallback | None,
     ) -> RunResult:
         run_dir = self.workspace.new_run()
         config = state_to_config(state)
@@ -103,6 +107,7 @@ class RunService:
                 seed=seed,
             ),
             cancel_event=cancel_event,
+            progress_callback=progress_callback,
         )
         sequences, summary = index_fasta(fasta_path, state.settings.molecule)
         report = parse_random_report(report_path)
@@ -132,6 +137,7 @@ class RunService:
         seed: int,
         sampled: bool,
         cancel_event: threading.Event | None,
+        progress_callback: ProgressCallback | None,
     ) -> RunResult:
         run_dir = self.workspace.new_run()
         config = state_to_alignment_config(state)
@@ -156,6 +162,7 @@ class RunService:
             genome_output=genome_output,
             seed=seed,
             cancel_event=cancel_event,
+            progress_callback=progress_callback,
         )
         sequences, summary = index_fasta(outcome.queries_path, state.settings.molecule)
         aligned_files: dict[str, Path] = {}

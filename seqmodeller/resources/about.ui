@@ -101,7 +101,7 @@
           </font>
          </property>
          <property name="text">
-          <string>[SeqModeller](https://github.com/Dannyzimmer/SeqModeller.git) *v2.2.0*</string>
+          <string>[SeqModeller](https://github.com/Dannyzimmer/SeqModeller.git) *v2.3.0*</string>
          </property>
          <property name="textFormat">
           <enum>Qt::TextFormat::MarkdownText</enum>
@@ -150,7 +150,7 @@
           </font>
          </property>
          <property name="text">
-          <string>based on [fastaModeller](https://github.com/Dannyzimmer/fastaModeller.git) *v1.3.0*</string>
+          <string>based on [fastaModeller](https://github.com/Dannyzimmer/fastaModeller.git) *v1.4.0*</string>
          </property>
          <property name="textFormat">
           <enum>Qt::TextFormat::MarkdownText</enum>

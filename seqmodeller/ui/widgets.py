@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 
-from PyQt6.QtCore import QModelIndex, QPoint, QSignalBlocker, Qt, QTimer
+from PyQt6.QtCore import QElapsedTimer, QModelIndex, QPoint, QSignalBlocker, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QFont, QGuiApplication, QPalette
 from PyQt6.QtWidgets import (
     QApplication,
@@ -15,10 +15,12 @@ from PyQt6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLayout,
+    QProgressBar,
     QPushButton,
     QStyle,
     QStyledItemDelegate,
     QToolButton,
+    QToolTip,
     QVBoxLayout,
     QWidget,
 )
@@ -75,6 +77,7 @@ class HintPopup(QFrame):
 
     @classmethod
     def show_for(cls, anchor: QWidget, title: str, description: str) -> None:
+        QToolTip.hideText()
         if cls._current is not None:
             cls._current.close()
         popup = cls(title, description)
@@ -129,6 +132,7 @@ class InfoButton(QToolButton):
         HintPopup.show_for(self, self._title, self._description)
 
     def enterEvent(self, event) -> None:
+        QToolTip.hideText()
         self._timer.start()
         super().enterEvent(event)
 
@@ -157,6 +161,107 @@ class InfoButton(QToolButton):
             event.accept()
             return
         super().keyPressEvent(event)
+
+
+
+class GenerationProgressOverlay(QFrame):
+    """Non-modal progress card that floats without moving the main layout."""
+
+    cancel_requested = pyqtSignal()
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setFrameShape(QFrame.Shape.StyledPanel)
+        self.setObjectName("GenerationProgress")
+        self.setFixedWidth(390)
+        self.setFixedHeight(142)
+        palette = self.palette()
+        background = palette.color(QPalette.ColorRole.AlternateBase).name()
+        border = palette.color(QPalette.ColorRole.Mid).name()
+        self.setStyleSheet(
+            "QFrame#GenerationProgress {"
+            f" background-color: {background}; border: 1px solid {border};"
+            " border-radius: 10px; }"
+        )
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setSpacing(6)
+        self.title = QLabel("Generating")
+        title_font = QFont(self.title.font())
+        title_font.setWeight(QFont.Weight.DemiBold)
+        self.title.setFont(title_font)
+        self.phase = QLabel("Preparing…")
+        make_muted(self.phase)
+        self.bar = QProgressBar()
+        self.bar.setTextVisible(False)
+        self.bar.setRange(0, 0)
+        self.bar.setMinimumHeight(22)
+        self.elapsed = QLabel("0.0 s")
+        make_muted(self.elapsed)
+        self.cancel = QPushButton("Cancel generation")
+        self.cancel.setToolTip("Stop the running generation and keep the current results.")
+        self.cancel.clicked.connect(self._request_cancel)
+        layout.addWidget(self.title)
+        layout.addWidget(self.phase)
+        layout.addWidget(self.bar)
+        bottom = QHBoxLayout()
+        bottom.addWidget(self.elapsed, 1)
+        bottom.addWidget(self.cancel)
+        layout.addLayout(bottom)
+        self._clock = QElapsedTimer()
+        self._ticker = QTimer(self)
+        self._ticker.setInterval(250)
+        self._ticker.timeout.connect(self._update_elapsed)
+        self.hide()
+
+    def start(self, title: str = "Generating") -> None:
+        self.title.setText(title)
+        self.phase.setText("Preparing…")
+        self.bar.setRange(0, 0)
+        self.cancel.setEnabled(True)
+        self.cancel.setText("Cancel generation")
+        self._clock.start()
+        self._ticker.start()
+        self._update_elapsed()
+        self.adjustSize()
+        self.setFixedWidth(390)
+        self.show()
+        self.raise_()
+
+    def set_phase(self, phase: str) -> None:
+        labels = {
+            "preparing_reference": "Preparing reference…",
+            "generating_queries": "Generating queries…",
+            "generating_sequences": "Generating sequences…",
+        }
+        if phase:
+            self.phase.setText(labels.get(phase, phase.replace("_", " ").title()))
+
+    def set_progress(self, done: int, total: int, phase: str = "") -> None:
+        self.set_phase(phase)
+        if total > 0:
+            self.bar.setRange(0, total)
+            self.bar.setValue(min(done, total))
+            self.phase.setText(f"{self.phase.text()} · {done} of {total}")
+        else:
+            self.bar.setRange(0, 0)
+
+    def set_cancelling(self) -> None:
+        self.phase.setText("Cancelling generation…")
+        self.cancel.setEnabled(False)
+        self.cancel.setText("Cancelling…")
+        self.bar.setRange(0, 0)
+
+    def finish(self) -> None:
+        self._ticker.stop()
+        self.hide()
+
+    def _request_cancel(self) -> None:
+        self.cancel_requested.emit()
+
+    def _update_elapsed(self) -> None:
+        if self._clock.isValid():
+            self.elapsed.setText(f"{self._clock.elapsed() / 1000.0:.1f} s")
 
 
 def with_info(widget: QWidget | QLayout, title: str, description: str) -> QWidget:
