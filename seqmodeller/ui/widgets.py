@@ -6,7 +6,17 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 
 from PyQt6.QtCore import QModelIndex, QSignalBlocker, Qt
-from PyQt6.QtWidgets import QDoubleSpinBox, QStyledItemDelegate
+from PyQt6.QtWidgets import (
+    QDoubleSpinBox,
+    QFormLayout,
+    QHBoxLayout,
+    QLayout,
+    QMessageBox,
+    QStyle,
+    QStyledItemDelegate,
+    QToolButton,
+    QWidget,
+)
 
 
 @contextmanager
@@ -16,6 +26,72 @@ def block_signals(*widgets) -> Iterator[None]:
         yield
     finally:
         del blockers
+
+
+class InfoButton(QToolButton):
+    """Small information button that opens an English help message."""
+
+    def __init__(self, title: str, description: str, parent=None) -> None:
+        super().__init__(parent)
+        self._title = title
+        self._description = description
+        self.setIcon(
+            self.style().standardIcon(
+                QStyle.StandardPixmap.SP_MessageBoxInformation
+            )
+        )
+        self.setAutoRaise(True)
+        self.setFixedSize(20, 20)
+        self.setToolTip(description)
+        self.setAccessibleName(f"About {title}")
+        self.clicked.connect(self._show_help)
+
+    def _show_help(self) -> None:
+        QMessageBox.information(
+            self.parentWidget() or self,
+            self._title,
+            self._description,
+        )
+
+
+def with_info(widget: QWidget | QLayout, title: str, description: str) -> QWidget:
+    """Wrap a field or layout with an information button."""
+    container = QWidget()
+    layout = QHBoxLayout(container)
+    layout.setContentsMargins(0, 0, 0, 0)
+    layout.setSpacing(4)
+    if isinstance(widget, QLayout):
+        layout.addLayout(widget, 1)
+    else:
+        widget.setToolTip(description)
+        layout.addWidget(widget, 1)
+    layout.addWidget(InfoButton(title, description, container), 0)
+    container.setToolTip(description)
+    return container
+
+
+def add_help_row(
+    form: QFormLayout,
+    label: str,
+    widget: QWidget | QLayout,
+    title: str,
+    description: str,
+) -> QWidget:
+    """Add a form row with a tooltip and an information button."""
+    container = with_info(widget, title, description)
+    form.addRow(label, container)
+    label_widget = form.labelForField(container)
+    if label_widget is not None:
+        label_widget.setToolTip(description)
+    return container
+
+
+def set_header_tooltips(table, descriptions: dict[int, str]) -> None:
+    """Attach help text to table column headers."""
+    for column, description in descriptions.items():
+        item = table.horizontalHeaderItem(column)
+        if item is not None:
+            item.setToolTip(description)
 
 
 class WeightDelegate(QStyledItemDelegate):

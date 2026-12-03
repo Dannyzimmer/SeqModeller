@@ -159,3 +159,18 @@ def test_insight_strip_keeps_fixed_height(qapp, tmp_path, monkeypatch):
     assert window.stale_banner.height() == 20
     window.state.dirty = False
     window.close()
+
+
+def test_generation_parameters_have_help(qapp, tmp_path, monkeypatch):
+    _patch_questions(monkeypatch)
+    from seqmodeller.ui.widgets import InfoButton
+
+    window = MainWindow(FakeService(), SessionStore(tmp_path / "session.json"), draft_path=tmp_path / "draft.json")
+    window.auto_preview.setChecked(False)
+    assert "alphabet" in window.molecule_combo.toolTip().lower()
+    assert window.batch_editor.generate.toolTip()
+    assert window.batch_editor.min_len.toolTip()
+    assert window.seed_edit.toolTip()
+    assert len(window.findChildren(InfoButton)) >= 8
+    window.state.dirty = False
+    window.close()

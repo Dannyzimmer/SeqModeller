@@ -28,8 +28,21 @@ from PyQt6.QtWidgets import (
 
 from ..domain.models import AlignmentGroup, InsertSpec, ReferenceSpec, RepeatSpec, SequenceBatch
 from ..domain.molecules import Molecule, get_molecule
+from .help import (
+    ALIGNMENT_HELP,
+    BATCH_HELP,
+    COMPOSITION_HELP,
+    INSERT_HELP,
+    REFERENCE_HELP,
+    REPEAT_HELP,
+)
 from .models import CompositionTableModel
-from .widgets import WeightDelegate
+from .widgets import (
+    InfoButton,
+    WeightDelegate,
+    add_help_row,
+    set_header_tooltips,
+)
 
 
 class CompositionEditor(QWidget):
@@ -63,7 +76,15 @@ class CompositionEditor(QWidget):
         layout.addLayout(buttons)
         self.total = QLabel()
         self.total.setObjectName("Muted")
-        layout.addWidget(self.total)
+        info_row = QHBoxLayout()
+        info_row.addWidget(self.total, 1)
+        info_row.addWidget(InfoButton("Composition", COMPOSITION_HELP, self))
+        layout.addLayout(info_row)
+        self.view.setToolTip(COMPOSITION_HELP)
+        self.add_button.setToolTip("Add another allowed symbol to the composition.")
+        self.remove_button.setToolTip("Remove the selected symbol from the composition.")
+        self.uniform_button.setToolTip("Set equal weights for all canonical symbols.")
+        self.normalize_button.setToolTip("Scale the weights so they sum to 1.")
         self.add_button.clicked.connect(self._add_symbol)
         self.remove_button.clicked.connect(self._remove_symbol)
         self.uniform_button.clicked.connect(self._uniform)
@@ -133,6 +154,15 @@ class RepeatTable(QWidget):
         self.table.setHorizontalHeaderLabels(
             ["Pattern", "Likelihood", "Min reps", "Max reps"]
         )
+        set_header_tooltips(
+            self.table,
+            {
+                0: REPEAT_HELP["pattern"],
+                1: REPEAT_HELP["likelihood"],
+                2: REPEAT_HELP["min_reps"],
+                3: REPEAT_HELP["max_reps"],
+            },
+        )
         self.table.horizontalHeader().setStretchLastSection(True)
         self.table.verticalHeader().setVisible(False)
         layout.addWidget(self.table)
@@ -143,6 +173,8 @@ class RepeatTable(QWidget):
         buttons.addWidget(self.remove_button)
         buttons.addStretch(1)
         layout.addLayout(buttons)
+        self.add_button.setToolTip("Add a new repeat pattern.")
+        self.remove_button.setToolTip("Remove the selected repeat pattern.")
         self.add_button.clicked.connect(self._add)
         self.remove_button.clicked.connect(self._remove)
         self.table.itemChanged.connect(self._table_changed)
@@ -209,6 +241,18 @@ class InsertTable(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         self.table = QTableWidget(0, len(self.HEADERS))
         self.table.setHorizontalHeaderLabels(self.HEADERS)
+        set_header_tooltips(
+            self.table,
+            {
+                0: INSERT_HELP["sequence"],
+                1: INSERT_HELP["total"],
+                2: INSERT_HELP["min_split"],
+                3: INSERT_HELP["max_split"],
+                4: INSERT_HELP["ave_gap"],
+                5: INSERT_HELP["sd_gap"],
+                6: INSERT_HELP["mutation_rate"],
+            },
+        )
         self.table.horizontalHeader().setStretchLastSection(True)
         self.table.verticalHeader().setVisible(False)
         layout.addWidget(self.table)
@@ -219,6 +263,8 @@ class InsertTable(QWidget):
         buttons.addWidget(self.remove_button)
         buttons.addStretch(1)
         layout.addLayout(buttons)
+        self.add_button.setToolTip("Add a new insert sequence.")
+        self.remove_button.setToolTip("Remove the selected insert sequence.")
         self.add_button.clicked.connect(self._add)
         self.remove_button.clicked.connect(self._remove)
         self.table.itemChanged.connect(self._table_changed)
@@ -296,10 +342,10 @@ class BatchEditor(QWidget):
         self.max_len = QSpinBox()
         for spin in (self.min_len, self.max_len):
             spin.setRange(0, 10_000_000)
-        form.addRow("Base ID", self.base_id)
-        form.addRow("Sequences", self.generate)
-        form.addRow("Min length", self.min_len)
-        form.addRow("Max length", self.max_len)
+        add_help_row(form, "Base ID", self.base_id, "Base ID", BATCH_HELP["base_id"])
+        add_help_row(form, "Sequences", self.generate, "Sequence count", BATCH_HELP["generate"])
+        add_help_row(form, "Min length", self.min_len, "Minimum length", BATCH_HELP["min_len"])
+        add_help_row(form, "Max length", self.max_len, "Maximum length", BATCH_HELP["max_len"])
         layout.addWidget(basic)
         composition_box = QGroupBox("Composition")
         composition_layout = QVBoxLayout(composition_box)
@@ -309,11 +355,39 @@ class BatchEditor(QWidget):
         if show_repeats:
             repeats_box = QGroupBox("Tandem repeats")
             repeats_layout = QVBoxLayout(repeats_box)
+            repeat_info = QHBoxLayout()
+            repeat_info.addWidget(QLabel("Each row defines a tandem repeat."))
+            repeat_info.addWidget(
+                InfoButton(
+                    "Repeat parameters",
+                    "\n".join(
+                        f"{key.replace('_', ' ').title()}: {value}"
+                        for key, value in REPEAT_HELP.items()
+                    ),
+                    repeats_box,
+                )
+            )
+            repeat_info.addStretch(1)
+            repeats_layout.addLayout(repeat_info)
             self.repeats = RepeatTable()
             repeats_layout.addWidget(self.repeats)
             layout.addWidget(repeats_box)
             inserts_box = QGroupBox("Inserts")
             inserts_layout = QVBoxLayout(inserts_box)
+            insert_info = QHBoxLayout()
+            insert_info.addWidget(QLabel("Each row defines an inserted sequence."))
+            insert_info.addWidget(
+                InfoButton(
+                    "Insert parameters",
+                    "\n".join(
+                        f"{key.replace('_', ' ').title()}: {value}"
+                        for key, value in INSERT_HELP.items()
+                    ),
+                    inserts_box,
+                )
+            )
+            insert_info.addStretch(1)
+            inserts_layout.addLayout(insert_info)
             self.inserts = InsertTable()
             inserts_layout.addWidget(self.inserts)
             layout.addWidget(inserts_box)
@@ -372,15 +446,18 @@ class ReferenceEditor(QWidget):
         self.source = QComboBox()
         self.source.addItem("Generate reference", "generate")
         self.source.addItem("Use existing FASTA", "fasta")
-        form.addRow("Source", self.source)
+        add_help_row(form, "Source", self.source, "Reference source", REFERENCE_HELP["source"])
         self.path = QLineEdit()
+        self.path.setToolTip(REFERENCE_HELP["path"])
         self.browse = QPushButton("Browse…")
+        self.browse.setToolTip("Choose an existing reference FASTA file.")
         self.inspect = QPushButton("Inspect")
+        self.inspect.setToolTip("Read the FASTA headers and list contig names and lengths.")
         path_row = QHBoxLayout()
         path_row.addWidget(self.path, 1)
         path_row.addWidget(self.browse)
         path_row.addWidget(self.inspect)
-        form.addRow("FASTA", path_row)
+        add_help_row(form, "FASTA", path_row, "Reference FASTA", REFERENCE_HELP["path"])
         layout.addLayout(form)
         self.stack = QStackedWidget()
         generated = QWidget()
@@ -393,6 +470,10 @@ class ReferenceEditor(QWidget):
         batch_row.addWidget(self.batch_combo, 1)
         batch_row.addWidget(self.add_batch)
         batch_row.addWidget(self.remove_batch)
+        batch_row.addWidget(InfoButton("Reference batch", REFERENCE_HELP["batch"], generated))
+        self.batch_combo.setToolTip(REFERENCE_HELP["batch"])
+        self.add_batch.setToolTip("Add another random reference batch.")
+        self.remove_batch.setToolTip("Remove the selected reference batch.")
         generated_layout.addLayout(batch_row)
         self.batch_editor = BatchEditor(show_repeats=False)
         generated_layout.addWidget(self.batch_editor)
@@ -401,8 +482,18 @@ class ReferenceEditor(QWidget):
         existing_layout = QVBoxLayout(existing)
         self.catalog_table = QTableWidget(0, 2)
         self.catalog_table.setHorizontalHeaderLabels(["Contig", "Length"])
+        set_header_tooltips(
+            self.catalog_table,
+            {0: "Contig name from the selected reference FASTA.", 1: "Contig length in residues."},
+        )
+        self.catalog_table.setToolTip(REFERENCE_HELP["catalog"])
         self.catalog_table.horizontalHeader().setStretchLastSection(True)
         self.catalog_table.verticalHeader().setVisible(False)
+        catalog_info = QHBoxLayout()
+        catalog_info.addWidget(QLabel("Reference catalog"))
+        catalog_info.addWidget(InfoButton("Reference catalog", REFERENCE_HELP["catalog"], existing))
+        catalog_info.addStretch(1)
+        existing_layout.addLayout(catalog_info)
         existing_layout.addWidget(self.catalog_table)
         self.stack.addWidget(existing)
         layout.addWidget(self.stack)
@@ -520,25 +611,25 @@ class GroupEditor(QWidget):
         self.group_id.setToolTip("Use Add in the sidebar to create a new group ID")
         self.count = QSpinBox()
         self.count.setRange(1, 1_000_000)
-        form.addRow("Group ID", self.group_id)
-        form.addRow("Sequences", self.count)
+        add_help_row(form, "Group ID", self.group_id, "Group ID", ALIGNMENT_HELP["group_id"])
+        add_help_row(form, "Sequences", self.count, "Sequence count", ALIGNMENT_HELP["count"])
         self.use_locus = QCheckBox("Use a specific locus")
-        form.addRow("", self.use_locus)
+        add_help_row(form, "", self.use_locus, "Specific locus", ALIGNMENT_HELP["use_locus"])
         self.region_min = QSpinBox()
         self.region_max = QSpinBox()
         for spin in (self.region_min, self.region_max):
             spin.setRange(1, 100_000_000)
-        form.addRow("Region min", self.region_min)
-        form.addRow("Region max", self.region_max)
+        add_help_row(form, "Region min", self.region_min, "Region minimum", ALIGNMENT_HELP["region_min"])
+        add_help_row(form, "Region max", self.region_max, "Region maximum", ALIGNMENT_HELP["region_max"])
         self.contig = QComboBox()
         self.contig.setEditable(True)
         self.locus_start = QSpinBox()
         self.locus_end = QSpinBox()
         for spin in (self.locus_start, self.locus_end):
             spin.setRange(1, 1_000_000_000)
-        form.addRow("Contig", self.contig)
-        form.addRow("Locus start", self.locus_start)
-        form.addRow("Locus end", self.locus_end)
+        add_help_row(form, "Contig", self.contig, "Contig", ALIGNMENT_HELP["contig"])
+        add_help_row(form, "Locus start", self.locus_start, "Locus start", ALIGNMENT_HELP["locus_start"])
+        add_help_row(form, "Locus end", self.locus_end, "Locus end", ALIGNMENT_HELP["locus_end"])
         self.identity = QDoubleSpinBox()
         self.identity.setDecimals(4)
         self.identity.setRange(0, 1)
@@ -553,19 +644,19 @@ class GroupEditor(QWidget):
         self.variable_positions = QDoubleSpinBox()
         self.variable_positions.setDecimals(4)
         self.variable_positions.setRange(0, 1)
-        form.addRow("Identity", self.identity)
-        form.addRow("Gap rate", self.gap_rate)
-        form.addRow("Deletion fraction", self.deletion_fraction)
-        form.addRow("Variable positions", self.variable_positions)
+        add_help_row(form, "Identity", self.identity, "Identity", ALIGNMENT_HELP["identity"])
+        add_help_row(form, "Gap rate", self.gap_rate, "Gap rate", ALIGNMENT_HELP["gap_rate"])
+        add_help_row(form, "Deletion fraction", self.deletion_fraction, "Deletion fraction", ALIGNMENT_HELP["deletion_fraction"])
+        add_help_row(form, "Variable positions", self.variable_positions, "Variable positions", ALIGNMENT_HELP["variable_positions"])
         self.gap_min = QSpinBox()
         self.gap_max = QSpinBox()
         for spin in (self.gap_min, self.gap_max):
             spin.setRange(1, 1_000_000)
         self.gap_mean = QDoubleSpinBox()
         self.gap_mean.setRange(1, 1_000_000)
-        form.addRow("Gap min", self.gap_min)
-        form.addRow("Gap max", self.gap_max)
-        form.addRow("Gap mean", self.gap_mean)
+        add_help_row(form, "Gap min", self.gap_min, "Gap minimum", ALIGNMENT_HELP["gap_min"])
+        add_help_row(form, "Gap max", self.gap_max, "Gap maximum", ALIGNMENT_HELP["gap_max"])
+        add_help_row(form, "Gap mean", self.gap_mean, "Gap mean", ALIGNMENT_HELP["gap_mean"])
         layout.addWidget(basic)
         composition_box = QGroupBox("Group composition")
         composition_layout = QVBoxLayout(composition_box)

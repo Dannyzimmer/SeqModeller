@@ -75,8 +75,10 @@ seqmodeller
 
 Changing the molecule resets every composition to a uniform distribution over
 the new alphabet, so RNA and protein experiments start with the correct symbols.
-The seed can stay random or be fixed. After a run, the resolved seed is shown in
-the toolbar and status bar and can be pinned for reproducible follow-up runs.
+Every generation parameter has an English tooltip and an information button
+that explains exactly how it affects the result. The seed can stay random or be
+fixed. After a run, the resolved seed is shown in the toolbar and status bar and
+can be pinned for reproducible follow-up runs.
 
 ## Random sequence configuration
 

@@ -47,10 +47,14 @@ class CompositionTableModel(QAbstractTableModel):
         orientation: Qt.Orientation,
         role: int = Qt.ItemDataRole.DisplayRole,
     ):
-        if role != Qt.ItemDataRole.DisplayRole:
-            return None
         if orientation == Qt.Orientation.Horizontal:
-            return {0: "Symbol", 1: "Weight"}.get(section)
+            if role == Qt.ItemDataRole.DisplayRole:
+                return {0: "Symbol", 1: "Weight"}.get(section)
+            if role == Qt.ItemDataRole.ToolTipRole:
+                return {
+                    0: "Residue symbol included in the composition.",
+                    1: "Relative weight for this symbol; the engine normalizes all weights.",
+                }.get(section)
         return None
 
     def data(self, index: QModelIndex, role: int = Qt.ItemDataRole.DisplayRole):

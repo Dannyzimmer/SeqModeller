@@ -22,6 +22,8 @@ from ..domain.models import MODE_ALIGNMENT, AppState
 from ..domain.results import RunResult
 from ..paths import resource_path
 from ..services.exporter import ExportOptions
+from .help import EXPORT_HELP
+from .widgets import add_help_row, with_info
 
 
 class AboutDialog(QDialog):
@@ -71,9 +73,11 @@ class ExportDialog(QDialog):
         browse.clicked.connect(self._choose_folder)
         folder_row.addWidget(self.destination, 1)
         folder_row.addWidget(browse)
-        form.addRow("Folder", folder_row)
+        form.addRow("Folder", with_info(folder_row, "Export folder", EXPORT_HELP["folder"]))
         self.prefix = QLineEdit(state.name.replace(" ", "_") or "experiment")
-        form.addRow("File prefix", self.prefix)
+        add_help_row(form, "File prefix", self.prefix, "File prefix", EXPORT_HELP["prefix"])
+        self.destination.setToolTip(EXPORT_HELP["folder"])
+        browse.setToolTip("Choose the export folder.")
         layout.addLayout(form)
 
         self.sequences = QCheckBox("Sequence FASTA")
@@ -88,15 +92,15 @@ class ExportDialog(QDialog):
         self.aligned.setChecked(True)
         self.stats.setChecked(False)
         self.reference.setChecked(True)
-        layout.addWidget(self.sequences)
+        layout.addWidget(with_info(self.sequences, "Sequence FASTA", EXPORT_HELP["sequences"]))
         if state.mode == MODE_ALIGNMENT:
-            layout.addWidget(self.report)
-            layout.addWidget(self.reference)
-            layout.addWidget(self.aligned)
+            layout.addWidget(with_info(self.report, "Alignment report", EXPORT_HELP["report"]))
+            layout.addWidget(with_info(self.reference, "Reference FASTA", EXPORT_HELP["reference"]))
+            layout.addWidget(with_info(self.aligned, "Aligned FASTA", EXPORT_HELP["aligned"]))
         else:
-            layout.addWidget(self.report)
-        layout.addWidget(self.config)
-        layout.addWidget(self.stats)
+            layout.addWidget(with_info(self.report, "Generation report", EXPORT_HELP["report"]))
+        layout.addWidget(with_info(self.config, "Configuration JSON", EXPORT_HELP["config"]))
+        layout.addWidget(with_info(self.stats, "Statistics CSV", EXPORT_HELP["stats"]))
 
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Cancel

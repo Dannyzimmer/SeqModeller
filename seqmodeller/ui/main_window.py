@@ -60,8 +60,9 @@ from ..services.session import RecentFile, SessionStore
 from .charts import InsightStrip
 from .dialogs import AboutDialog, ExportDialog
 from .editors import BatchEditor, GroupEditor, ReferenceEditor
+from .help import GLOBAL_HELP
 from .results import ResultsPanel
-from .widgets import block_signals
+from .widgets import InfoButton, add_help_row, block_signals, with_info
 
 
 class RunWorker(QObject):
@@ -189,22 +190,33 @@ class MainWindow(QMainWindow):
         self.action_new = QAction("New Experiment…", self)
         self.action_new.setShortcut(QKeySequence.StandardKey.New)
         self.action_new_random = QAction("New Random Experiment", self)
+        self.action_new_random.setToolTip("Start a new experiment that generates random sequence batches.")
         self.action_new_alignment = QAction("New Synthetic Alignment Experiment", self)
+        self.action_new_alignment.setToolTip("Start a new experiment that generates queries against a reference genome or proteome.")
         self.action_open = QAction("Open Config…", self)
         self.action_open.setShortcut(QKeySequence.StandardKey.Open)
         self.action_save = QAction("Save Config", self)
         self.action_save.setShortcut(QKeySequence.StandardKey.Save)
         self.action_save_as = QAction("Save Config As…", self)
         self.action_save_as.setShortcut(QKeySequence.StandardKey.SaveAs)
+        self.action_save_as.setToolTip("Save the current experiment JSON under a new path.")
         self.action_export = QAction("Export…", self)
         self.action_export.setShortcut(QKeySequence("Ctrl+Shift+E"))
         self.action_validate = QAction("Validate", self)
         self.action_validate.setShortcut(QKeySequence("Ctrl+Shift+V"))
         self.action_generate = QAction("Generate", self)
         self.action_generate.setShortcut(QKeySequence("Ctrl+Return"))
+        self.action_generate.setToolTip("Run the full generation with the current parameters.")
+        self.action_validate.setToolTip("Check the configuration with the GUI and fastamodeller validators.")
+        self.action_export.setToolTip("Export a completed full run.")
+        self.action_new.setToolTip("Start a new random or synthetic-alignment experiment.")
+        self.action_open.setToolTip("Open an existing fastamodeller or SeqModeller JSON configuration.")
+        self.action_save.setToolTip("Save the current experiment as a JSON configuration.")
         self.action_cancel = QAction("Cancel", self)
         self.action_cancel.setShortcut(QKeySequence.StandardKey.Cancel)
+        self.action_cancel.setToolTip("Cancel the running generation.")
         self.action_pin_seed = QAction("Pin Last Seed", self)
+        self.action_pin_seed.setToolTip("Use the last resolved seed as a fixed seed for future runs.")
         self.action_about = QAction("About SeqModeller", self)
         self.action_exit = QAction("Exit", self)
         self.action_exit.setShortcut(QKeySequence.StandardKey.Quit)
@@ -238,18 +250,21 @@ class MainWindow(QMainWindow):
         toolbar.addWidget(QLabel("  Seed "))
         self.random_seed = QCheckBox("Random")
         self.random_seed.setChecked(True)
+        self.random_seed.setToolTip(GLOBAL_HELP["seed"])
         self.random_seed.toggled.connect(self._seed_mode_changed)
         toolbar.addWidget(self.random_seed)
         self.seed_edit = QLineEdit()
         self.seed_edit.setValidator(QIntValidator(0, 2_147_483_647, self))
         self.seed_edit.setFixedWidth(130)
         self.seed_edit.setEnabled(False)
+        self.seed_edit.setToolTip(GLOBAL_HELP["seed"])
         self.seed_edit.editingFinished.connect(self._seed_value_changed)
         toolbar.addWidget(self.seed_edit)
         self.pin_button = QPushButton("Pin")
-        self.pin_button.setToolTip("Pin the last resolved seed")
+        self.pin_button.setToolTip("Pin the last resolved seed for reproducible runs.")
         self.pin_button.clicked.connect(self._pin_seed)
         toolbar.addWidget(self.pin_button)
+        toolbar.addWidget(InfoButton("Seed", GLOBAL_HELP["seed"], self))
         self.last_seed_label = QLabel("")
         self.last_seed_label.setObjectName("Muted")
         self.statusBar().addPermanentWidget(self.last_seed_label)
@@ -357,14 +372,24 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout(frame)
         self.name_edit = QLineEdit()
         self.name_edit.setPlaceholderText("Experiment name")
+        self.name_edit.setToolTip(GLOBAL_HELP["experiment_name"])
         self.name_edit.editingFinished.connect(self._name_changed)
-        layout.addWidget(self.name_edit)
+        layout.addWidget(
+            with_info(self.name_edit, "Experiment name", GLOBAL_HELP["experiment_name"])
+        )
         layout.addWidget(QLabel("Experiment type"))
         self.mode_combo = QComboBox()
         self.mode_combo.addItem("Random sequences", MODE_RANDOM)
         self.mode_combo.addItem("Synthetic alignments", MODE_ALIGNMENT)
+        self.mode_combo.setToolTip(GLOBAL_HELP["experiment_type"])
         self.mode_combo.currentIndexChanged.connect(self._mode_combo_changed)
-        layout.addWidget(self.mode_combo)
+        layout.addWidget(
+            with_info(
+                self.mode_combo,
+                "Experiment type",
+                GLOBAL_HELP["experiment_type"],
+            )
+        )
         self.mode_label = QLabel()
         self.mode_label.setObjectName("Muted")
         self.mode_label.setWordWrap(True)
@@ -399,12 +424,15 @@ class MainWindow(QMainWindow):
         self.seq_wrap.setRange(0, 1_000_000)
         self.seq_wrap.setSpecialValueText("No wrap")
         self.auto_preview = QCheckBox("Live preview while editing")
-        form.addRow("Molecule", self.molecule_combo)
-        form.addRow("ID padding", self.id_padding)
-        form.addRow("Sequence wrap", self.seq_wrap)
-        form.addRow("", self.auto_preview)
+        add_help_row(form, "Molecule", self.molecule_combo, "Molecule", GLOBAL_HELP["molecule"])
+        add_help_row(form, "ID padding", self.id_padding, "ID padding", GLOBAL_HELP["id_padding"])
+        add_help_row(form, "Sequence wrap", self.seq_wrap, "Sequence wrap", GLOBAL_HELP["seq_wrap"])
+        add_help_row(form, "", self.auto_preview, "Live preview", GLOBAL_HELP["auto_preview"])
         layout.addWidget(global_box)
         self.editor_stack = QStackedWidget()
+        self.editor_stack.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding
+        )
         self.batch_editor = BatchEditor()
         self.reference_editor = ReferenceEditor()
         self.group_editor = GroupEditor()
