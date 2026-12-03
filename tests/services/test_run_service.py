@@ -114,3 +114,19 @@ def test_preview_seed_and_reference_cache(tmp_path):
     assert second.seed == 123
     assert first.genome_path == second.genome_path
     assert first.genome_path is not None and first.genome_path.exists()
+
+
+def test_alignment_preview_limit_is_ten():
+    from seqmodeller.services.run_service import _sampled_alignment_config
+
+    config = {
+        "groups": [
+            {
+                "count": 50,
+                "identity": 0.9,
+                "variable_positions": 0.0,
+            }
+        ]
+    }
+    sampled = _sampled_alignment_config(config)
+    assert sampled["groups"][0]["count"] == 10

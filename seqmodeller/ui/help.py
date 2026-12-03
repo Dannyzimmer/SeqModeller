@@ -114,7 +114,12 @@ ALIGNMENT_HELP = {
 
 VIEWER_HELP = {
     "group": "Select the alignment group to display. Each group is an independent gapped FASTA file.",
-    "column_width": "Width in pixels of each alignment column. Increase it to read bases comfortably.",
+    "column_width": (
+        "Width in pixels of each alignment column. Increase it to read bases "
+        "comfortably. At the smallest widths the viewer switches to color-only "
+        "blocks without letters, so you can inspect the whole alignment from a "
+        "distance. Use Ctrl+mouse wheel or the zoom buttons to change it."
+    ),
     "go_to": "Scrolls the alignment to a 1-based column position.",
     "find": "Searches the reference row for a motif and scrolls to the first match.",
     "copy": "Copies the current group's aligned FASTA to the clipboard.",

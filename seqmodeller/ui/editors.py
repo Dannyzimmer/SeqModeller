@@ -40,6 +40,7 @@ from .models import CompositionTableModel
 from .widgets import (
     InfoButton,
     WeightDelegate,
+    add_help_fields_row,
     add_help_row,
     set_header_tooltips,
 )
@@ -344,8 +345,14 @@ class BatchEditor(QWidget):
             spin.setRange(0, 10_000_000)
         add_help_row(form, "Base ID", self.base_id, "Base ID", BATCH_HELP["base_id"])
         add_help_row(form, "Sequences", self.generate, "Sequence count", BATCH_HELP["generate"])
-        add_help_row(form, "Min length", self.min_len, "Minimum length", BATCH_HELP["min_len"])
-        add_help_row(form, "Max length", self.max_len, "Maximum length", BATCH_HELP["max_len"])
+        add_help_fields_row(
+            form,
+            "Length",
+            [
+                ("Min", self.min_len, "Minimum length", BATCH_HELP["min_len"]),
+                ("Max", self.max_len, "Maximum length", BATCH_HELP["max_len"]),
+            ],
+        )
         layout.addWidget(basic)
         composition_box = QGroupBox("Composition")
         composition_layout = QVBoxLayout(composition_box)
@@ -457,7 +464,10 @@ class ReferenceEditor(QWidget):
         path_row.addWidget(self.path, 1)
         path_row.addWidget(self.browse)
         path_row.addWidget(self.inspect)
-        add_help_row(form, "FASTA", path_row, "Reference FASTA", REFERENCE_HELP["path"])
+        self.path_container = add_help_row(
+            form, "FASTA", path_row, "Reference FASTA", REFERENCE_HELP["path"]
+        )
+        self.path_label = form.labelForField(self.path_container)
         layout.addLayout(form)
         self.stack = QStackedWidget()
         generated = QWidget()
@@ -515,6 +525,7 @@ class ReferenceEditor(QWidget):
         self.path.setText(reference.path)
         self._refresh_batches()
         self.stack.setCurrentIndex(0 if reference.source == "generate" else 1)
+        self._update_source_visibility()
         self._loading = False
 
     def _refresh_batches(self) -> None:
@@ -533,7 +544,14 @@ class ReferenceEditor(QWidget):
             return
         self._reference.source = str(self.source.currentData())
         self.stack.setCurrentIndex(0 if self._reference.source == "generate" else 1)
+        self._update_source_visibility()
         self.changed.emit()
+
+    def _update_source_visibility(self) -> None:
+        show_path = str(self.source.currentData()) == "fasta"
+        self.path_container.setVisible(show_path)
+        if self.path_label is not None:
+            self.path_label.setVisible(show_path)
 
     def _path_changed(self) -> None:
         if self._loading:
@@ -619,8 +637,14 @@ class GroupEditor(QWidget):
         self.region_max = QSpinBox()
         for spin in (self.region_min, self.region_max):
             spin.setRange(1, 100_000_000)
-        add_help_row(form, "Region min", self.region_min, "Region minimum", ALIGNMENT_HELP["region_min"])
-        add_help_row(form, "Region max", self.region_max, "Region maximum", ALIGNMENT_HELP["region_max"])
+        add_help_fields_row(
+            form,
+            "Region",
+            [
+                ("Min", self.region_min, "Region minimum", ALIGNMENT_HELP["region_min"]),
+                ("Max", self.region_max, "Region maximum", ALIGNMENT_HELP["region_max"]),
+            ],
+        )
         self.contig = QComboBox()
         self.contig.setEditable(True)
         self.locus_start = QSpinBox()
@@ -628,8 +652,14 @@ class GroupEditor(QWidget):
         for spin in (self.locus_start, self.locus_end):
             spin.setRange(1, 1_000_000_000)
         add_help_row(form, "Contig", self.contig, "Contig", ALIGNMENT_HELP["contig"])
-        add_help_row(form, "Locus start", self.locus_start, "Locus start", ALIGNMENT_HELP["locus_start"])
-        add_help_row(form, "Locus end", self.locus_end, "Locus end", ALIGNMENT_HELP["locus_end"])
+        add_help_fields_row(
+            form,
+            "Locus",
+            [
+                ("Start", self.locus_start, "Locus start", ALIGNMENT_HELP["locus_start"]),
+                ("End", self.locus_end, "Locus end", ALIGNMENT_HELP["locus_end"]),
+            ],
+        )
         self.identity = QDoubleSpinBox()
         self.identity.setDecimals(4)
         self.identity.setRange(0, 1)
@@ -644,19 +674,47 @@ class GroupEditor(QWidget):
         self.variable_positions = QDoubleSpinBox()
         self.variable_positions.setDecimals(4)
         self.variable_positions.setRange(0, 1)
-        add_help_row(form, "Identity", self.identity, "Identity", ALIGNMENT_HELP["identity"])
-        add_help_row(form, "Gap rate", self.gap_rate, "Gap rate", ALIGNMENT_HELP["gap_rate"])
-        add_help_row(form, "Deletion fraction", self.deletion_fraction, "Deletion fraction", ALIGNMENT_HELP["deletion_fraction"])
-        add_help_row(form, "Variable positions", self.variable_positions, "Variable positions", ALIGNMENT_HELP["variable_positions"])
+        add_help_fields_row(
+            form,
+            "Targets",
+            [
+                ("Identity", self.identity, "Identity", ALIGNMENT_HELP["identity"]),
+                ("Gap rate", self.gap_rate, "Gap rate", ALIGNMENT_HELP["gap_rate"]),
+            ],
+        )
+        add_help_fields_row(
+            form,
+            "Variation",
+            [
+                (
+                    "Deletions",
+                    self.deletion_fraction,
+                    "Deletion fraction",
+                    ALIGNMENT_HELP["deletion_fraction"],
+                ),
+                (
+                    "Variable",
+                    self.variable_positions,
+                    "Variable positions",
+                    ALIGNMENT_HELP["variable_positions"],
+                ),
+            ],
+        )
         self.gap_min = QSpinBox()
         self.gap_max = QSpinBox()
         for spin in (self.gap_min, self.gap_max):
             spin.setRange(1, 1_000_000)
         self.gap_mean = QDoubleSpinBox()
         self.gap_mean.setRange(1, 1_000_000)
-        add_help_row(form, "Gap min", self.gap_min, "Gap minimum", ALIGNMENT_HELP["gap_min"])
-        add_help_row(form, "Gap max", self.gap_max, "Gap maximum", ALIGNMENT_HELP["gap_max"])
-        add_help_row(form, "Gap mean", self.gap_mean, "Gap mean", ALIGNMENT_HELP["gap_mean"])
+        add_help_fields_row(
+            form,
+            "Gaps",
+            [
+                ("Min", self.gap_min, "Gap minimum", ALIGNMENT_HELP["gap_min"]),
+                ("Max", self.gap_max, "Gap maximum", ALIGNMENT_HELP["gap_max"]),
+                ("Mean", self.gap_mean, "Gap mean", ALIGNMENT_HELP["gap_mean"]),
+            ],
+        )
         layout.addWidget(basic)
         composition_box = QGroupBox("Group composition")
         composition_layout = QVBoxLayout(composition_box)

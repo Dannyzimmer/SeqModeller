@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PyQt6.QtCore import QAbstractTableModel, QModelIndex, Qt, pyqtSignal
+from PyQt6.QtCore import QAbstractTableModel, QEvent, QModelIndex, Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QFont, QGuiApplication, QPainter
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -424,6 +424,7 @@ class AlignmentDelegate(QStyledItemDelegate):
         model = index.model()
         reference = model.reference_symbol(index.column()) if hasattr(model, "reference_symbol") else ""
         is_reference = model.is_reference(index.row()) if hasattr(model, "is_reference") else False
+        compact = option.rect.width() < 10
         painter.save()
         if option.state & QStyle.StateFlag.State_Selected:
             painter.fillRect(option.rect, option.palette.highlight())
@@ -431,26 +432,29 @@ class AlignmentDelegate(QStyledItemDelegate):
         else:
             text_color = option.palette.text().color()
             if symbol == "-":
-                painter.fillRect(option.rect, option.palette.alternateBase())
+                color = QColor("#8E8E93")
+                color.setAlpha(180 if compact else 70)
+                painter.fillRect(option.rect, color)
                 text_color = option.palette.placeholderText().color()
             elif symbol and reference and not is_reference and symbol != reference:
                 highlight = QColor("#D32F2F")
-                highlight.setAlpha(55)
+                highlight.setAlpha(190 if compact else 55)
                 painter.fillRect(option.rect, highlight)
             elif symbol:
                 color = sequence_color(symbol)
-                color.setAlpha(38)
+                color.setAlpha(230 if compact else 38)
                 painter.fillRect(option.rect, color)
-        painter.setPen(text_color)
-        painter.drawText(option.rect, Qt.AlignmentFlag.AlignCenter, symbol)
-        if symbol and reference and not is_reference and symbol != reference and symbol != "-":
-            painter.setPen(QColor("#D32F2F"))
-            painter.drawLine(
-                option.rect.left() + 2,
-                option.rect.bottom() - 2,
-                option.rect.right() - 2,
-                option.rect.bottom() - 2,
-            )
+        if not compact:
+            painter.setPen(text_color)
+            painter.drawText(option.rect, Qt.AlignmentFlag.AlignCenter, symbol)
+            if symbol and reference and not is_reference and symbol != reference and symbol != "-":
+                painter.setPen(QColor("#D32F2F"))
+                painter.drawLine(
+                    option.rect.left() + 2,
+                    option.rect.bottom() - 2,
+                    option.rect.right() - 2,
+                    option.rect.bottom() - 2,
+                )
         painter.restore()
 
 
@@ -560,46 +564,64 @@ class AlignmentView(QWidget):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         layout = QVBoxLayout(self)
-        controls = QHBoxLayout()
-        controls.addWidget(QLabel("Group"))
+        controls_top = QHBoxLayout()
+        controls_top.addWidget(QLabel("Group"))
         self.group_combo = QComboBox()
         self.group_combo.setToolTip(VIEWER_HELP["group"])
         self.group_combo.currentIndexChanged.connect(self._load_group)
-        controls.addWidget(self.group_combo)
-        controls.addWidget(InfoButton("Alignment group", VIEWER_HELP["group"], self))
-        controls.addWidget(QLabel("Column width"))
+        controls_top.addWidget(self.group_combo)
+        controls_top.addWidget(InfoButton("Alignment group", VIEWER_HELP["group"], self))
+        controls_top.addWidget(QLabel("Zoom"))
+        self.zoom_out_button = QPushButton("−")
+        self.zoom_out_button.setFixedWidth(28)
+        self.zoom_out_button.setToolTip("Zoom out (Ctrl+mouse wheel also works).")
+        self.zoom_out_button.clicked.connect(self._zoom_out)
+        controls_top.addWidget(self.zoom_out_button)
         self.zoom = QSpinBox()
-        self.zoom.setRange(8, 32)
+        self.zoom.setRange(2, 48)
         self.zoom.setValue(16)
         self.zoom.setToolTip(VIEWER_HELP["column_width"])
         self.zoom.valueChanged.connect(self._set_column_width)
-        controls.addWidget(self.zoom)
-        controls.addWidget(InfoButton("Column width", VIEWER_HELP["column_width"], self))
-        controls.addWidget(QLabel("Go to"))
+        controls_top.addWidget(self.zoom)
+        self.zoom_in_button = QPushButton("+")
+        self.zoom_in_button.setFixedWidth(28)
+        self.zoom_in_button.setToolTip("Zoom in (Ctrl+mouse wheel also works).")
+        self.zoom_in_button.clicked.connect(self._zoom_in)
+        controls_top.addWidget(self.zoom_in_button)
+        self.fit_button = QPushButton("Fit")
+        self.fit_button.setToolTip("Fit the entire alignment into the visible width.")
+        self.fit_button.clicked.connect(self._fit_to_width)
+        controls_top.addWidget(self.fit_button)
+        controls_top.addWidget(InfoButton("Zoom", VIEWER_HELP["column_width"], self))
+        controls_top.addWidget(QLabel("Go to"))
         self.position = QSpinBox()
         self.position.setRange(1, 1)
         self.position.setToolTip(VIEWER_HELP["go_to"])
         self.position.valueChanged.connect(self._go_to_position)
-        controls.addWidget(self.position)
-        controls.addWidget(InfoButton("Go to position", VIEWER_HELP["go_to"], self))
+        controls_top.addWidget(self.position)
+        controls_top.addWidget(InfoButton("Go to position", VIEWER_HELP["go_to"], self))
+        controls_top.addStretch(1)
+        layout.addLayout(controls_top)
+
+        controls_bottom = QHBoxLayout()
         self.find_edit = QLineEdit()
         self.find_edit.setPlaceholderText("Find motif")
-        self.find_edit.setFixedWidth(120)
+        self.find_edit.setFixedWidth(160)
         self.find_edit.setToolTip(VIEWER_HELP["find"])
         self.find_edit.returnPressed.connect(self._find_motif)
-        controls.addWidget(self.find_edit)
+        controls_bottom.addWidget(self.find_edit)
         self.find_button = QPushButton("Find")
         self.find_button.setToolTip(VIEWER_HELP["find"])
         self.find_button.clicked.connect(self._find_motif)
-        controls.addWidget(self.find_button)
-        controls.addWidget(InfoButton("Find motif", VIEWER_HELP["find"], self))
-        self.copy_button = QPushButton("Copy FASTA")
+        controls_bottom.addWidget(self.find_button)
+        controls_bottom.addWidget(InfoButton("Find motif", VIEWER_HELP["find"], self))
+        controls_bottom.addStretch(1)
+        self.copy_button = QPushButton("Copy aligned FASTA")
         self.copy_button.setToolTip(VIEWER_HELP["copy"])
         self.copy_button.clicked.connect(self._copy_fasta)
-        controls.addWidget(self.copy_button)
-        controls.addWidget(InfoButton("Copy aligned FASTA", VIEWER_HELP["copy"], self))
-        controls.addStretch(1)
-        layout.addLayout(controls)
+        controls_bottom.addWidget(self.copy_button)
+        controls_bottom.addWidget(InfoButton("Copy aligned FASTA", VIEWER_HELP["copy"], self))
+        layout.addLayout(controls_bottom)
         self.conservation = ConservationOverview()
         self.conservation.seeked.connect(self._seek_alignment)
         layout.addWidget(self.conservation)
@@ -621,6 +643,7 @@ class AlignmentView(QWidget):
         self.table.verticalHeader().setDefaultSectionSize(20)
         self.table.verticalHeader().setMinimumWidth(140)
         self.table.horizontalHeader().setDefaultSectionSize(16)
+        self.table.horizontalHeader().setMinimumSectionSize(2)
         layout.addWidget(self.table, 1)
         self.legend = QLabel("Reference row (when present) · '-' gap · red underline mismatch")
         self.legend.setObjectName("Muted")
@@ -628,6 +651,9 @@ class AlignmentView(QWidget):
         self.table.horizontalScrollBar().valueChanged.connect(
             self._update_conservation_viewport
         )
+        self.table.installEventFilter(self)
+        self.table.viewport().installEventFilter(self)
+        self.conservation.installEventFilter(self)
         self._result: RunResult | None = None
         self.clear()
 
@@ -686,6 +712,33 @@ class AlignmentView(QWidget):
     def _set_column_width(self, width: int) -> None:
         self.table.horizontalHeader().setDefaultSectionSize(width)
         self._update_conservation_viewport()
+
+    def _zoom_out(self) -> None:
+        self.zoom.setValue(max(self.zoom.minimum(), self.zoom.value() - 2))
+
+    def _zoom_in(self) -> None:
+        self.zoom.setValue(min(self.zoom.maximum(), self.zoom.value() + 2))
+
+    def _fit_to_width(self) -> None:
+        columns = self.model.columnCount()
+        if columns <= 0:
+            return
+        available = max(1, self.table.viewport().width())
+        width = max(2, min(48, available // columns))
+        self.zoom.setValue(width)
+
+    def eventFilter(self, obj, event) -> bool:
+        if (
+            event.type() == QEvent.Type.Wheel
+            and event.modifiers() & Qt.KeyboardModifier.ControlModifier
+        ):
+            delta = event.angleDelta().y()
+            if delta > 0:
+                self._zoom_in()
+            elif delta < 0:
+                self._zoom_out()
+            return True
+        return super().eventFilter(obj, event)
 
     def _seek_alignment(self, fraction: float) -> None:
         bar = self.table.horizontalScrollBar()

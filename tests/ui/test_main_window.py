@@ -174,3 +174,19 @@ def test_generation_parameters_have_help(qapp, tmp_path, monkeypatch):
     assert len(window.findChildren(InfoButton)) >= 8
     window.state.dirty = False
     window.close()
+
+
+def test_reference_fasta_row_is_hidden_when_generating(qapp, tmp_path, monkeypatch):
+    _patch_questions(monkeypatch)
+    window = MainWindow(FakeService(), SessionStore(tmp_path / "session.json"), draft_path=tmp_path / "draft.json")
+    window.auto_preview.setChecked(False)
+    window.state = window._new_alignment_state()
+    window._refresh_all()
+    window.sidebar.setCurrentRow(0)
+    editor = window.reference_editor
+    editor.source.setCurrentIndex(editor.source.findData("generate"))
+    assert editor.path_container.isHidden()
+    editor.source.setCurrentIndex(editor.source.findData("fasta"))
+    assert not editor.path_container.isHidden()
+    window.state.dirty = False
+    window.close()

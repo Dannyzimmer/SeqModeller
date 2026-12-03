@@ -6,10 +6,12 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 
 from PyQt6.QtCore import QModelIndex, QSignalBlocker, Qt
+from PyQt6.QtGui import QPalette
 from PyQt6.QtWidgets import (
     QDoubleSpinBox,
     QFormLayout,
     QHBoxLayout,
+    QLabel,
     QLayout,
     QMessageBox,
     QStyle,
@@ -83,6 +85,45 @@ def add_help_row(
     label_widget = form.labelForField(container)
     if label_widget is not None:
         label_widget.setToolTip(description)
+    return container
+
+
+def make_muted(widget) -> None:
+    """Render a label with secondary text color."""
+    palette = widget.palette()
+    palette.setColor(
+        QPalette.ColorRole.WindowText,
+        palette.color(QPalette.ColorRole.PlaceholderText),
+    )
+    widget.setPalette(palette)
+
+
+def add_help_fields_row(
+    form: QFormLayout,
+    label: str,
+    fields: list[tuple[str, QWidget, str, str]],
+) -> QWidget:
+    """Add a row with several related fields, captions and help buttons."""
+    container = QWidget()
+    layout = QHBoxLayout(container)
+    layout.setContentsMargins(0, 0, 0, 0)
+    layout.setSpacing(4)
+    descriptions: list[str] = []
+    for index, (caption, widget, title, description) in enumerate(fields):
+        if index:
+            layout.addSpacing(6)
+        caption_label = QLabel(caption)
+        make_muted(caption_label)
+        caption_label.setToolTip(description)
+        layout.addWidget(caption_label)
+        widget.setToolTip(description)
+        layout.addWidget(widget, 1)
+        layout.addWidget(InfoButton(title, description, container), 0)
+        descriptions.append(description)
+    form.addRow(label, container)
+    label_widget = form.labelForField(container)
+    if label_widget is not None:
+        label_widget.setToolTip("\n".join(descriptions))
     return container
 
 

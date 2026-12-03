@@ -24,7 +24,7 @@ def _sampled_random_config(config: dict, limit: int = 20) -> dict:
     return sampled
 
 
-def _sampled_alignment_config(config: dict, limit: int = 5) -> dict:
+def _sampled_alignment_config(config: dict, limit: int = 10) -> dict:
     sampled = copy.deepcopy(config)
     for group in sampled.get("groups", []):
         original = int(group.get("count", 1))

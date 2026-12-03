@@ -76,7 +76,8 @@ seqmodeller
 Changing the molecule resets every composition to a uniform distribution over
 the new alphabet, so RNA and protein experiments start with the correct symbols.
 Every generation parameter has an English tooltip and an information button
-that explains exactly how it affects the result. The seed can stay random or be
+that explains exactly how it affects the result. Related values such as minimum
+and maximum lengths or locus bounds share a row to keep the form compact. The seed can stay random or be
 fixed. After a run, the resolved seed is shown in the toolbar and status bar and
 can be pinned for reproducible follow-up runs.
 
@@ -180,7 +181,13 @@ it in a real alignment viewer:
 - Mismatches are marked with a red underline in addition to color.
 - Compressed conservation overview with a draggable viewport.
 - Adjustable column width, “Go to position” and motif search.
+- Zoom controls and `Ctrl` + mouse wheel. At the smallest widths the viewer
+  switches to color-only blocks so the whole alignment can be inspected from a
+  distance; **Fit** fits all columns to the available width.
 - Copy the current aligned FASTA to the clipboard.
+- The sampled alignment preview uses up to 10 queries per group.
+- The FASTA selector is shown only when the reference source is an existing
+  file; it is hidden while generating a reference.
 - The **Alignments** tab is shown only for synthetic-alignment experiments; in
   random mode it is hidden instead of appearing disabled.
 

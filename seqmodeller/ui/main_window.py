@@ -62,7 +62,14 @@ from .dialogs import AboutDialog, ExportDialog
 from .editors import BatchEditor, GroupEditor, ReferenceEditor
 from .help import GLOBAL_HELP
 from .results import ResultsPanel
-from .widgets import InfoButton, add_help_row, block_signals, with_info
+from .widgets import (
+    InfoButton,
+    add_help_fields_row,
+    add_help_row,
+    block_signals,
+    make_muted,
+    with_info,
+)
 
 
 class RunWorker(QObject):
@@ -393,6 +400,7 @@ class MainWindow(QMainWindow):
         self.mode_label = QLabel()
         self.mode_label.setObjectName("Muted")
         self.mode_label.setWordWrap(True)
+        make_muted(self.mode_label)
         layout.addWidget(self.mode_label)
         layout.addWidget(QLabel("Structure"))
         self.sidebar = QListWidget()
@@ -425,8 +433,14 @@ class MainWindow(QMainWindow):
         self.seq_wrap.setSpecialValueText("No wrap")
         self.auto_preview = QCheckBox("Live preview while editing")
         add_help_row(form, "Molecule", self.molecule_combo, "Molecule", GLOBAL_HELP["molecule"])
-        add_help_row(form, "ID padding", self.id_padding, "ID padding", GLOBAL_HELP["id_padding"])
-        add_help_row(form, "Sequence wrap", self.seq_wrap, "Sequence wrap", GLOBAL_HELP["seq_wrap"])
+        add_help_fields_row(
+            form,
+            "Output",
+            [
+                ("ID padding", self.id_padding, "ID padding", GLOBAL_HELP["id_padding"]),
+                ("Wrap", self.seq_wrap, "Sequence wrap", GLOBAL_HELP["seq_wrap"]),
+            ],
+        )
         add_help_row(form, "", self.auto_preview, "Live preview", GLOBAL_HELP["auto_preview"])
         layout.addWidget(global_box)
         self.editor_stack = QStackedWidget()
