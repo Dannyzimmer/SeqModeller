@@ -6,6 +6,7 @@ from PyQt6.QtCore import QAbstractTableModel, QEvent, QModelIndex, Qt, pyqtSigna
 from PyQt6.QtGui import QColor, QFont, QGuiApplication, QKeySequence, QPainter, QShortcut
 from PyQt6.QtWidgets import (
     QAbstractItemView,
+    QCheckBox,
     QComboBox,
     QFrame,
     QGridLayout,
@@ -173,15 +174,19 @@ class ChartsStatsView(QWidget):
 
         self.fastq_box = QGroupBox("FASTQ reads")
         fastq_grid = QGridLayout(self.fastq_box)
+        self.fastq_summary = QLabel("")
+        self.fastq_summary.setObjectName("Muted")
+        self.fastq_summary.setWordWrap(True)
+        fastq_grid.addWidget(self.fastq_summary, 0, 0, 1, 3)
         self.fastq_quality = ValueHistogram()
         self.fastq_length = ValueHistogram()
         self.fastq_insert = ValueHistogram()
-        fastq_grid.addWidget(QLabel("Read quality"), 0, 0)
-        fastq_grid.addWidget(self.fastq_quality, 1, 0)
-        fastq_grid.addWidget(QLabel("Read length"), 0, 1)
-        fastq_grid.addWidget(self.fastq_length, 1, 1)
-        fastq_grid.addWidget(QLabel("Insert size"), 0, 2)
-        fastq_grid.addWidget(self.fastq_insert, 1, 2)
+        fastq_grid.addWidget(QLabel("Read quality"), 1, 0)
+        fastq_grid.addWidget(self.fastq_quality, 2, 0)
+        fastq_grid.addWidget(QLabel("Read length"), 1, 1)
+        fastq_grid.addWidget(self.fastq_length, 2, 1)
+        fastq_grid.addWidget(QLabel("Insert size"), 1, 2)
+        fastq_grid.addWidget(self.fastq_insert, 2, 2)
         self.fastq_box.setVisible(False)
         layout.addWidget(self.fastq_box)
 
@@ -205,6 +210,7 @@ class ChartsStatsView(QWidget):
         self.paired.set_data([])
         self.bars.set_data([])
         self.fastq_box.setVisible(False)
+        self.fastq_summary.setText("")
         self.fastq_quality.set_values([])
         self.fastq_length.set_values([])
         self.fastq_insert.set_values([])
@@ -322,6 +328,28 @@ class ChartsStatsView(QWidget):
         stats = result.fastq_stats
         if stats is not None:
             self.fastq_box.setVisible(True)
+            cycles = (
+                f"{stats.cycles} cycles"
+                if stats.cycles is not None
+                else "per-sequence reads"
+            )
+            text = (
+                f"{stats.read_count:,} reads · {cycles} · "
+                f"mean Q {stats.mean_quality:.1f}"
+            )
+            if stats.adapter_readthrough_reads:
+                fraction = (
+                    stats.adapter_readthrough_reads / stats.read_count
+                    if stats.read_count
+                    else 0.0
+                )
+                text += (
+                    f" · {stats.adapter_readthrough_reads:,} adapter read-through "
+                    f"({fraction:.1%})"
+                )
+            if stats.adapter_3prime:
+                text += f" · adapter {stats.adapter_3prime}"
+            self.fastq_summary.setText(text)
             self.fastq_quality.set_counts(
                 stats.quality_counts, minimum=0, maximum=quality_max(stats.encoding)
             )
@@ -894,7 +922,18 @@ class AlignmentView(QWidget):
 
 
 class ReadTableModel(QAbstractTableModel):
-    HEADERS = ["ID", "Read", "Length", "Mean Q", "Min Q", "Errors", "Pair", "Group"]
+    HEADERS = [
+        "ID",
+        "Read",
+        "Length",
+        "Cycles",
+        "Mean Q",
+        "Min Q",
+        "Errors",
+        "Adapter",
+        "Pair",
+        "Group",
+    ]
 
     def __init__(self) -> None:
         super().__init__()
@@ -935,13 +974,15 @@ class ReadTableModel(QAbstractTableModel):
                 read.identifier,
                 f"R{read.read_number}",
                 str(len(read.sequence)),
+                str(read.cycles) if read.cycles is not None else "—",
                 f"{read.mean_quality:.1f}",
                 str(read.min_quality),
                 "yes" if read.simulated_errors else "—",
+                "yes" if read.adapter_readthrough else "—",
                 str(read.pair_index) if read.pair_index else "—",
                 read.group or "—",
             ][index.column()]
-        if role == Qt.ItemDataRole.TextAlignmentRole and index.column() in (2, 3, 4):
+        if role == Qt.ItemDataRole.TextAlignmentRole and index.column() in (2, 3, 4, 5):
             return Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
         return None
 
@@ -967,6 +1008,10 @@ class ReadsView(QWidget):
         self.group_combo.setToolTip(READS_HELP["filter"])
         self.group_combo.currentIndexChanged.connect(self._apply_filter)
         filters.addWidget(self.group_combo)
+        self.adapter_only = QCheckBox("Adapter read-through only")
+        self.adapter_only.setToolTip(READS_HELP["adapter_filter"])
+        self.adapter_only.toggled.connect(self._apply_filter)
+        filters.addWidget(self.adapter_only)
         filters.addWidget(InfoButton("Read filters", READS_HELP["filter"], self))
         filters.addStretch(1)
         layout.addLayout(filters)
@@ -1031,6 +1076,9 @@ class ReadsView(QWidget):
         self.group_combo.clear()
         self.group_combo.addItem("All groups", "")
         self.group_combo.blockSignals(False)
+        self.adapter_only.blockSignals(True)
+        self.adapter_only.setChecked(False)
+        self.adapter_only.blockSignals(False)
         self.quality_chart.set_counts({})
         self.length_chart.set_counts({})
         self.insert_chart.set_counts({})
@@ -1067,11 +1115,13 @@ class ReadsView(QWidget):
             return
         read_filter = int(self.type_combo.currentData() or 0)
         group_filter = self.group_combo.currentData() or ""
+        adapter_only = self.adapter_only.isChecked()
         reads = [
             read
             for read in self._stats.reads
             if (read_filter == 0 or read.read_number == read_filter)
             and (not group_filter or read.group == group_filter)
+            and (not adapter_only or read.adapter_readthrough)
         ]
         self.model.set_reads(reads)
         self.detail.clear()
@@ -1100,6 +1150,12 @@ class ReadsView(QWidget):
                 f"Fragment: {read.fragment_start}–{read.fragment_end} "
                 f"({read.fragment_end - read.fragment_start} bp)"
             )
+        if read.cycles is not None:
+            details.append(f"Cycles: {read.cycles}")
+        if read.adapter_readthrough:
+            details.append("Adapter read-through: yes")
+        if self._stats is not None and self._stats.adapter_3prime:
+            details.append(f"3′ adapter: {self._stats.adapter_3prime}")
         if read.group:
             details.append(f"Group: {read.group}")
         self.detail.setPlainText("\n".join(details))
@@ -1128,6 +1184,7 @@ class CohortView(QWidget):
         "Groups",
         "Sequences",
         "Reads",
+        "Adapter",
         "Mean Q",
     ]
 
@@ -1190,6 +1247,11 @@ class CohortView(QWidget):
                 groups or "—",
                 str(result.summary.total_sequences),
                 str(result.fastq_stats.read_count if result.fastq_stats else "—"),
+                str(
+                    result.fastq_stats.adapter_readthrough_reads
+                    if result.fastq_stats
+                    else "—"
+                ),
                 mean_quality,
             ]
             for column, value in enumerate(values):

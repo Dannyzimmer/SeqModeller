@@ -117,6 +117,8 @@ class FastqReadInfo:
     fragment_start: int | None = None
     fragment_end: int | None = None
     group: str = ""
+    cycles: int | None = None
+    adapter_readthrough: bool = False
 
 
 @dataclass
@@ -133,6 +135,9 @@ class FastqStats:
     mean_quality: float = 0.0
     min_quality: int = 0
     max_quality: int = 0
+    cycles: int | None = None
+    adapter_3prime: str = ""
+    adapter_readthrough_reads: int = 0
     length_counts: dict[int, int] = field(default_factory=dict)
     quality_counts: dict[int, int] = field(default_factory=dict)
     quality_by_position: list[float] = field(default_factory=list)

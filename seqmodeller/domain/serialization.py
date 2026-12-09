@@ -223,20 +223,66 @@ def _parse_fastq(value: Any, issues: list[ValidationIssue]) -> FastqSpec:
     limit = quality_max(encoding)
     spec.quality_max = limit
 
+    cycles_raw = value.get("cycles")
     read_length_raw = value.get("read_length")
-    if read_length_raw is None or read_length_raw is False:
-        spec.read_length = None
-    else:
-        try:
-            parsed_length = int(read_length_raw)
-        except (TypeError, ValueError):
+    cycles_present = cycles_raw is not None and cycles_raw is not False
+    read_length_present = (
+        read_length_raw is not None and read_length_raw is not False
+    )
+    spec.cycles = None
+    if cycles_present or read_length_present:
+        parsed_cycles: int | None = None
+        parsed_read_length: int | None = None
+        if cycles_present and cycles_raw is not None:
+            try:
+                parsed_cycles = int(cycles_raw)
+            except (TypeError, ValueError):
+                issues.append(
+                    ValidationIssue(
+                        "fastq.cycles",
+                        f"must be an integer, got {cycles_raw!r}",
+                    )
+                )
+            else:
+                if parsed_cycles < 1:
+                    issues.append(
+                        ValidationIssue("fastq.cycles", "must be at least 1")
+                    )
+        if read_length_present and read_length_raw is not None:
+            try:
+                parsed_read_length = int(read_length_raw)
+            except (TypeError, ValueError):
+                issues.append(
+                    ValidationIssue(
+                        "fastq.read_length",
+                        f"must be an integer, got {read_length_raw!r}",
+                    )
+                )
+            else:
+                if parsed_read_length < 1:
+                    issues.append(
+                        ValidationIssue(
+                            "fastq.read_length", "must be at least 1"
+                        )
+                    )
+        if (
+            parsed_cycles is not None
+            and parsed_read_length is not None
+            and parsed_cycles != parsed_read_length
+        ):
             issues.append(
-                ValidationIssue("fastq.read_length", f"must be an integer, got {read_length_raw!r}")
+                ValidationIssue(
+                    "fastq.cycles",
+                    "fastq.cycles and fastq.read_length must match",
+                )
             )
-        else:
-            if parsed_length < 1:
-                issues.append(ValidationIssue("fastq.read_length", "must be at least 1"))
-            spec.read_length = parsed_length
+        spec.cycles = (
+            parsed_cycles
+            if parsed_cycles is not None
+            else parsed_read_length
+        )
+
+    spec.adapter_3prime = str(value.get("adapter_3prime") or "").strip().upper()
 
     spec.paired_end = _to_bool(value.get("paired_end"), "fastq.paired_end", False, issues)
     spec.pairs_per_sequence = _to_int(
@@ -368,9 +414,9 @@ def _parse_fastq(value: Any, issues: list[ValidationIssue]) -> FastqSpec:
             issues,
         )
     elif spec.paired_end:
-        read_length = spec.read_length or 100
-        spec.insert_min = read_length
-        spec.insert_max = max(read_length * 2, read_length)
+        cycles = spec.cycles or 100
+        spec.insert_min = cycles
+        spec.insert_max = max(cycles * 2, cycles)
         spec.insert_mean = (spec.insert_min + spec.insert_max) / 2
     return spec
 

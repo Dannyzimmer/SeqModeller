@@ -20,7 +20,7 @@ from seqmodeller.services.exporter import (
     ExportService,
 )
 from seqmodeller.services.fastamodeller_cli import FastamodellerCli
-from seqmodeller.services.fastq_analytics import analyze_fastq
+from seqmodeller.services.fastq_analytics import analyze_fastq, iter_fastq
 from seqmodeller.services.report_parser import parse_report
 from seqmodeller.services.run_service import RunService
 from seqmodeller.services.workspace import WorkspaceManager
@@ -186,7 +186,7 @@ def test_fastq_random_run_and_export(tmp_path):
     state.batches["TEST"].max_len = 60
     state.fastq = FastqSpec(
         enabled=True,
-        read_length=25,
+        cycles=25,
         quality_mode="constant",
         quality_value=30,
     )
@@ -217,7 +217,7 @@ def test_fastq_alignment_paired_run(tmp_path):
     state.fastq = FastqSpec(
         enabled=True,
         paired_end=True,
-        read_length=20,
+        cycles=20,
         insert_min=40,
         insert_max=80,
         insert_mean=60.0,
@@ -246,7 +246,7 @@ def test_fastq_conversion_from_fasta(tmp_path):
     cli.convert_fastq(
         source,
         output,
-        {"read_length": 4, "quality": {"mode": "constant", "value": 30}},
+        {"cycles": 4, "quality": {"mode": "constant", "value": 30}},
         molecule="dna",
         seed=1,
     )
@@ -316,7 +316,7 @@ def test_cohort_independent_seeds_and_fastq(tmp_path):
     service = RunService(fastq_cli(), WorkspaceManager(tmp_path / "cache"))
     state = make_cohort_state()
     state.sample_seed_mode = SAMPLE_SEED_INDEPENDENT
-    state.fastq = FastqSpec(enabled=True, read_length=20)
+    state.fastq = FastqSpec(enabled=True, cycles=20)
     cohort = service.run_cohort(state)
     assert cohort.samples[0].seed != cohort.samples[1].seed
     for result in cohort.samples:
@@ -397,3 +397,81 @@ def test_cohort_document_pins_resolved_reference_seed(tmp_path):
     assert document["config"]["seed"] == cohort.reference_seed
     manifest = json.loads(cohort.manifest_path.read_text(encoding="utf-8"))
     assert manifest["config"]["seed"] == cohort.reference_seed
+
+
+def test_fastq_paired_adapter_read_through(tmp_path):
+    service = RunService(fastq_cli(), WorkspaceManager(tmp_path / "cache"))
+    state = make_random_state()
+    state.batches["TEST"].generate = 1
+    state.batches["TEST"].min_len = 20
+    state.batches["TEST"].max_len = 20
+    state.fastq = FastqSpec(
+        enabled=True,
+        paired_end=True,
+        cycles=10,
+        insert_min=6,
+        insert_max=6,
+        insert_mean=6,
+        adapter_3prime="AGATCGGAAG",
+    )
+    result = service.run(state, sampled=False)
+    stats = result.fastq_stats
+    assert stats is not None
+    assert stats.cycles == 10
+    assert stats.adapter_3prime == "AGATCGGAAG"
+    assert stats.adapter_readthrough_reads == 2
+    assert result.fastq_r1_path is not None and result.fastq_r2_path is not None
+    r1 = list(iter_fastq(result.fastq_r1_path))[0]
+    r2 = list(iter_fastq(result.fastq_r2_path))[0]
+    assert len(r1[1]) == 10 and len(r2[1]) == 10
+    assert r1[1].endswith("AGAT")
+    assert r2[1].endswith("CTTC")
+    assert "[adapter_readthrough=true]" in r1[0]
+    assert "[cycles=10]" in r1[0]
+    assert result.fastq_stats.reads[0].adapter_readthrough is True
+    assert result.fastq_stats.reads[0].cycles == 10
+
+
+def test_fastq_single_end_adapter_read_through(tmp_path):
+    service = RunService(fastq_cli(), WorkspaceManager(tmp_path / "cache"))
+    state = make_random_state()
+    state.batches["TEST"].generate = 1
+    state.batches["TEST"].min_len = 8
+    state.batches["TEST"].max_len = 8
+    state.fastq = FastqSpec(
+        enabled=True,
+        cycles=10,
+        adapter_3prime="AGATCGGAAG",
+    )
+    result = service.run(state, sampled=False)
+    stats = result.fastq_stats
+    assert stats is not None
+    assert stats.adapter_readthrough_reads == 1
+    assert result.fastq_r1_path is not None
+    record = list(iter_fastq(result.fastq_r1_path))[0]
+    assert len(record[1]) == 10
+    assert record[1].endswith("AG")
+    assert "[adapter_readthrough=true]" in record[0]
+
+
+def test_fastq_conversion_with_cycles_and_adapter(tmp_path):
+    cli = fastq_cli()
+    source = tmp_path / "input.fasta"
+    source.write_text(">SEQ1\nACGTAC\n", encoding="utf-8")
+    output = tmp_path / "converted.fastq"
+    cli.convert_fastq(
+        source,
+        output,
+        {
+            "cycles": 10,
+            "adapter_3prime": "AGATCGGAAG",
+            "quality": {"mode": "constant", "value": 30},
+        },
+        molecule="dna",
+        seed=1,
+    )
+    stats = analyze_fastq(output, cycles=10, adapter_3prime="AGATCGGAAG")
+    assert stats.adapter_readthrough_reads == 1
+    record = list(iter_fastq(output))[0]
+    assert len(record[1]) == 10
+    assert record[1].endswith("AGAT")

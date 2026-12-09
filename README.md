@@ -29,7 +29,7 @@ synthetic DNA, RNA and protein sequences. It is a PyQt6 frontend for the
 
 - Python 3.10 or newer.
 - PyQt6.
-- `fastamodeller>=1.4.0` with FASTQ support for FASTQ output.
+- `fastamodeller>=1.5.0` with FASTQ support for FASTQ output.
 
 ### `which fastamodeller` shows a different version
 
@@ -42,10 +42,10 @@ inside the app environment with:
 python -c "import fastamodeller; print(fastamodeller.__version__, fastamodeller.__file__)"
 ```
 
-If it is older than 1.4.0, upgrade that interpreter:
+If it is older than 1.5.0, upgrade that interpreter:
 
 ```bash
-python -m pip install --upgrade 'fastamodeller>=1.4.0'
+python -m pip install --upgrade 'fastamodeller>=1.5.0'
 ```
 
 For a local checkout that already includes FASTQ, install it in editable mode:
@@ -230,12 +230,16 @@ only.
 Select the **FASTQ** entry in the sidebar to configure it:
 
 - **Single-end** or **paired-end** layout.
-- Fixed **read length**; in single-end mode, disable the split option to write
+- **Cycles** per read; in single-end mode, disable the split option to write
   each whole sequence as one read.
+- Optional **3′ adapter** for Illumina-style read-through when an insert or the
+  final single-end segment is shorter than the cycles. R2 uses the
+  reverse-complement adapter.
 - **Pairs per sequence** and **insert size** range for paired-end data.
 - Quality model: `constant`, `profile`, `uniform` or `normal`.
 - `phred+33` or `phred+64` encoding; the quality ranges follow the encoding.
-- Optional quality-driven **simulated errors**, which affect only FASTQ reads.
+- Optional quality-driven **simulated errors**, which affect only the biological
+  insert; the adapter is not mutated.
 - Optional gzip compression (`.gz`).
 
 The exported configuration uses the fastamodeller `fastq` block:
@@ -243,21 +247,28 @@ The exported configuration uses the fastamodeller `fastq` block:
 ```json
 "fastq": {
     "quality": {"mode": "normal", "mean": 35, "sd": 3, "min": 20, "max": 40},
-    "read_length": 150,
+    "cycles": 150,
+    "adapter_3prime": "AGATCGGAAGAGCACACGTCTGAACTCCAGTCA",
     "paired_end": true,
-    "insert_size": {"min": 200, "max": 400, "mean": 300},
+    "insert_size": {"min": 120, "max": 400, "mean": 300},
     "pairs_per_sequence": 1,
     "simulate_errors": false,
     "encoding": "phred+33"
 }
 ```
 
+`cycles` is the canonical key in fastamodeller 1.5.0; `read_length` is still
+accepted as a compatibility alias. In paired-end mode, `insert_size.min` may be
+lower than `cycles` only when a 3′ adapter is configured, and the adapter must
+cover the shortest insert. In single-end mode, a short final segment uses the
+adapter when present; the GUI warns if the adapter may not cover the worst case.
+
 Reads are generated inside the same run as the sequences, so the progress card
 and cancellation keep working. A run with FASTQ enabled adds a **Reads** tab with
-a filterable read table, the sequence, ASCII quality string and Phred scores of
-the selected read, plus quality, read-length and insert-size charts. Existing
-FASTA files can be converted independently with
-**File → Convert FASTA to FASTQ…**.
+a filterable read table (including cycles and adapter read-through), the
+sequence, ASCII quality string and Phred scores of the selected read, plus
+quality, read-length and insert-size charts. Existing FASTA files can be
+converted independently with **File → Convert FASTA to FASTQ…**.
 
 ## Cohort samples
 

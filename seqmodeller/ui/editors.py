@@ -884,14 +884,28 @@ class FastqEditor(QWidget):
         body_layout = QVBoxLayout(self.body)
         body_layout.setContentsMargins(0, 0, 0, 0)
         body_form = QFormLayout()
-        self.split = QCheckBox("Split into fixed-length reads")
+        self.split = QCheckBox("Split into fixed-length reads (cycles)")
         add_help_row(body_form, "", self.split, "Split reads", FASTQ_HELP["split"])
-        self.read_length = QSpinBox()
-        self.read_length.setRange(1, 10_000_000)
-        self.read_length.setValue(150)
-        self.read_length_row = add_help_row(
-            body_form, "Read length", self.read_length, "Read length", FASTQ_HELP["read_length"]
+        self.cycles = QSpinBox()
+        self.cycles.setRange(1, 10_000_000)
+        self.cycles.setValue(150)
+        self.cycles_row = add_help_row(
+            body_form, "Cycles", self.cycles, "Cycles", FASTQ_HELP["cycles"]
         )
+        self.adapter = QLineEdit()
+        self.adapter.setPlaceholderText("Optional, e.g. AGATCGGAAGAGC")
+        self.adapter_row = add_help_row(
+            body_form,
+            "3′ adapter",
+            self.adapter,
+            "3′ adapter",
+            FASTQ_HELP["adapter"],
+        )
+        self.adapter_label = body_form.labelForField(self.adapter_row)
+        self.adapter_hint = QLabel("")
+        self.adapter_hint.setObjectName("Muted")
+        self.adapter_hint.setWordWrap(True)
+        body_form.addRow("", self.adapter_hint)
 
         self.paired_container = QWidget()
         paired_form = QFormLayout(self.paired_container)
@@ -1059,10 +1073,12 @@ class FastqEditor(QWidget):
         self.enable.toggled.connect(self._visibility_changed)
         self.layout_combo.currentIndexChanged.connect(self._visibility_changed)
         self.split.toggled.connect(self._visibility_changed)
+        self.cycles.valueChanged.connect(self._cycles_changed)
+        self.adapter.textChanged.connect(self._adapter_changed)
+        self.insert_min.valueChanged.connect(self._update_adapter_hint)
         self.quality_mode.currentIndexChanged.connect(self._quality_mode_changed)
         self.encoding.currentIndexChanged.connect(self._encoding_changed)
         for widget in (
-            self.read_length,
             self.pairs,
             self.insert_min,
             self.insert_max,
@@ -1089,8 +1105,9 @@ class FastqEditor(QWidget):
         self.layout_combo.setCurrentIndex(
             max(0, self.layout_combo.findData("paired" if spec.paired_end else "single"))
         )
-        self.split.setChecked(spec.read_length is not None)
-        self.read_length.setValue(spec.read_length or 150)
+        self.split.setChecked(spec.cycles is not None)
+        self.cycles.setValue(spec.cycles or 150)
+        self.adapter.setText(spec.adapter_3prime)
         self.pairs.setValue(max(1, spec.pairs_per_sequence))
         self.insert_min.setValue(max(1, spec.insert_min))
         self.insert_max.setValue(max(1, spec.insert_max))
@@ -1150,8 +1167,41 @@ class FastqEditor(QWidget):
         self._save()
 
     def _visibility_changed(self, *_args) -> None:
+        self._adjust_insert_size()
         self._update_visibility()
         self._save()
+
+    def _cycles_changed(self, *_args) -> None:
+        if self._loading:
+            return
+        self._adjust_insert_size()
+        self._update_visibility()
+        self._save()
+
+    def _adapter_changed(self, *_args) -> None:
+        if self._loading:
+            return
+        self._adjust_insert_size()
+        self._update_visibility()
+        self._save()
+
+    def _adjust_insert_size(self) -> None:
+        if self._loading:
+            return
+        paired = (self.layout_combo.currentData() or "single") == "paired"
+        if not paired or self.adapter.text().strip():
+            return
+        cycles = self.cycles.value()
+        if self.insert_min.value() >= cycles:
+            return
+        self._loading = True
+        self.insert_min.setValue(cycles)
+        if self.insert_max.value() < cycles:
+            self.insert_max.setValue(max(cycles * 2, cycles))
+        self.insert_mean.setValue(
+            (self.insert_min.value() + self.insert_max.value()) / 2
+        )
+        self._loading = False
 
     def _update_visibility(self) -> None:
         nucleic = self._molecule.nucleic
@@ -1159,18 +1209,78 @@ class FastqEditor(QWidget):
         self.enable.setEnabled(nucleic)
         self.body.setEnabled(nucleic and self.enable.isChecked())
         paired = (self.layout_combo.currentData() or "single") == "paired"
+        cycles_enabled = paired or self.split.isChecked()
         self.paired_container.setVisible(paired)
         self.split.setVisible(not paired)
-        self.read_length.setEnabled(paired or self.split.isChecked())
+        self.cycles.setEnabled(cycles_enabled)
+        self._set_row_visible(
+            self.adapter_row, self.adapter_label, cycles_enabled
+        )
+        self._update_adapter_hint()
         self.error_note.setVisible(self.simulate.isChecked())
+
+    def _update_adapter_hint(self, *_args) -> None:
+        paired = (self.layout_combo.currentData() or "single") == "paired"
+        cycles_enabled = paired or self.split.isChecked()
+        if not cycles_enabled:
+            self.adapter_hint.setVisible(False)
+            return
+        adapter = self.adapter.text().strip().upper()
+        if not adapter:
+            text = (
+                "Optional. Requires cycles; short inserts or the final split "
+                "segment are completed with it."
+            )
+        else:
+            invalid = self._molecule.invalid_symbols(adapter)
+            cycles = self.cycles.value()
+            if invalid:
+                text = (
+                    f"Warning: adapter symbols outside the {self._molecule.label} "
+                    f"alphabet: {', '.join(invalid)}."
+                )
+            elif paired and self.insert_min.value() < cycles:
+                needed = cycles - self.insert_min.value()
+                if len(adapter) < needed:
+                    text = (
+                        f"Warning: the adapter needs at least {needed} bases to "
+                        f"cover the shortest insert; it has {len(adapter)}."
+                    )
+                else:
+                    text = (
+                        "Short inserts (< cycles) will be completed with the adapter."
+                    )
+            elif not paired and len(adapter) < cycles - 1:
+                text = (
+                    "Warning: the final split read may need up to "
+                    f"{cycles - 1} adapter bases; the current adapter has "
+                    f"{len(adapter)}."
+                )
+            elif not paired:
+                text = "The final split read may be completed with the adapter."
+            else:
+                text = "Available for inserts shorter than cycles."
+        self.adapter_hint.setText(text)
+        self.adapter_hint.setVisible(True)
+
+    @staticmethod
+    def _set_row_visible(widget: QWidget, label: QWidget | None, visible: bool) -> None:
+        widget.setVisible(visible)
+        if label is not None:
+            label.setVisible(visible)
 
     def _save(self, *_args) -> None:
         if self._loading or self._spec is None:
             return
+        paired = (self.layout_combo.currentData() or "single") == "paired"
+        cycles_enabled = paired or self.split.isChecked()
+        adapter = (
+            self.adapter.text().strip().upper() if cycles_enabled else ""
+        )
         spec = FastqSpec(
             enabled=self.enable.isChecked() and self._molecule.nucleic,
-            paired_end=(self.layout_combo.currentData() or "single") == "paired",
-            read_length=None,
+            paired_end=paired,
+            cycles=None,
             pairs_per_sequence=self.pairs.value(),
             insert_min=self.insert_min.value(),
             insert_max=self.insert_max.value(),
@@ -1191,16 +1301,17 @@ class FastqEditor(QWidget):
             quality_mean=self.normal_mean.value(),
             quality_sd=self.normal_sd.value(),
             simulate_errors=self.simulate.isChecked(),
+            adapter_3prime=adapter,
             encoding=self.encoding.currentData() or "phred+33",
             compressed=self.compressed.isChecked(),
         )
-        if spec.paired_end or self.split.isChecked():
-            spec.read_length = self.read_length.value()
+        if cycles_enabled:
+            spec.cycles = self.cycles.value()
         # Copy into the shared object so the rest of the application sees it.
         for field_name in (
             "enabled",
             "paired_end",
-            "read_length",
+            "cycles",
             "pairs_per_sequence",
             "insert_min",
             "insert_max",
@@ -1213,6 +1324,7 @@ class FastqEditor(QWidget):
             "quality_mean",
             "quality_sd",
             "simulate_errors",
+            "adapter_3prime",
             "encoding",
             "compressed",
         ):

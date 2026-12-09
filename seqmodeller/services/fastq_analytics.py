@@ -60,11 +60,21 @@ def _as_int(value: str | None) -> int | None:
 
 
 class _Accumulator:
-    def __init__(self, encoding: str, paired: bool, max_reads: int) -> None:
+    def __init__(
+        self,
+        encoding: str,
+        paired: bool,
+        max_reads: int,
+        *,
+        cycles: int | None = None,
+        adapter_3prime: str = "",
+    ) -> None:
         self.stats = FastqStats(
             paired=paired,
             encoding=encoding,
             quality_offset=_ENCODING_OFFSETS.get(encoding, 33),
+            cycles=cycles,
+            adapter_3prime=adapter_3prime,
         )
         self._quality_sums: list[int] = []
         self._quality_positions: list[int] = []
@@ -103,6 +113,14 @@ class _Accumulator:
         simulated = metadata.get("simulated_errors", "").lower() == "true"
         if simulated:
             stats.simulated_error_reads += 1
+        read_cycles = _as_int(metadata.get("cycles"))
+        if read_cycles is not None and stats.cycles is None:
+            stats.cycles = read_cycles
+        adapter_readthrough = (
+            metadata.get("adapter_readthrough", "").lower() == "true"
+        )
+        if adapter_readthrough:
+            stats.adapter_readthrough_reads += 1
         pair_index = _as_int(metadata.get("pair")) or 0
         fragment_start = _as_int(metadata.get("fragment_start"))
         fragment_end = _as_int(metadata.get("fragment_end"))
@@ -130,6 +148,8 @@ class _Accumulator:
                     fragment_start=fragment_start,
                     fragment_end=fragment_end,
                     group=metadata.get("group", ""),
+                    cycles=read_cycles,
+                    adapter_readthrough=adapter_readthrough,
                 )
             )
 
@@ -158,10 +178,18 @@ def analyze_fastq(
     *,
     encoding: str = "phred+33",
     max_reads: int = 5000,
+    cycles: int | None = None,
+    adapter_3prime: str = "",
 ) -> FastqStats:
     """Aggregate statistics for a single-end or paired-end FASTQ run."""
     paired = r2_path is not None
-    accumulator = _Accumulator(encoding, paired, max(0, max_reads))
+    accumulator = _Accumulator(
+        encoding,
+        paired,
+        max(0, max_reads),
+        cycles=cycles,
+        adapter_3prime=adapter_3prime,
+    )
     accumulator.add_file(Path(r1_path), read_number=1)
     if r2_path is not None:
         accumulator.add_file(Path(r2_path), read_number=2)

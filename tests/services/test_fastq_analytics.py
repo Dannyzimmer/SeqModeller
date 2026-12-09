@@ -95,3 +95,25 @@ def test_incomplete_record_is_ignored(tmp_path: Path):
     assert list(iter_fastq(path)) == []
     stats = analyze_fastq(path)
     assert stats.read_count == 0
+
+
+def test_adapter_readthrough_statistics(tmp_path: Path):
+    path = tmp_path / "reads.fastq"
+    path.write_text(
+        _record(
+            "READ1",
+            "ACGTACAGAT",
+            [30] * 10,
+            description="[cycles=10] [adapter_readthrough=true]",
+        ),
+        encoding="utf-8",
+    )
+    stats = analyze_fastq(
+        path, cycles=10, adapter_3prime="AGATCGGAAG"
+    )
+    assert stats.cycles == 10
+    assert stats.adapter_3prime == "AGATCGGAAG"
+    assert stats.adapter_readthrough_reads == 1
+    read = stats.reads[0]
+    assert read.adapter_readthrough is True
+    assert read.cycles == 10

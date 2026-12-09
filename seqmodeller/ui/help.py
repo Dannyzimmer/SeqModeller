@@ -127,20 +127,32 @@ FASTQ_HELP = {
         "Paired-end samples an insert fragment and writes an R1 read plus the "
         "reverse-complement R2 read."
     ),
-    "read_length": (
-        "Length of each read. When disabled in single-end mode, the whole sequence "
-        "is written as a single read. Paired-end mode requires a read length."
+    "cycles": (
+        "Number of sequencing cycles per read. When disabled in single-end mode, "
+        "the whole sequence is written as a single read. Paired-end mode requires "
+        "cycles. In fastamodeller 1.5+, 'cycles' is the canonical key and "
+        "'read_length' remains a compatibility alias."
+    ),
+    "adapter": (
+        "Optional 3-prime adapter. When an insert or the final single-end segment "
+        "is shorter than the cycles, it is completed with the adapter up to the "
+        "configured cycles. R2 uses the reverse complement of the adapter. "
+        "Requires cycles, must belong to the active molecule alphabet and is not "
+        "mutated by simulated errors."
     ),
     "split": (
-        "Split each source sequence into fixed-length reads. Disable it to write the "
-        "entire sequence as one read."
+        "Split each source sequence into reads of the configured cycles. Disable "
+        "it to write the entire sequence as one read."
     ),
     "pairs": "Number of read pairs generated from each source sequence.",
-    "insert_min": "Minimum insert fragment length used for paired-end sampling.",
+    "insert_min": (
+        "Minimum insert fragment length used for paired-end sampling. It may be "
+        "lower than cycles only when a 3-prime adapter is configured."
+    ),
     "insert_max": "Maximum insert fragment length used for paired-end sampling.",
     "insert_mean": (
-        "Mean insert fragment length. It must be between the minimum and the maximum "
-        "and cannot be lower than the read length."
+        "Mean insert fragment length. It must be between the minimum and the maximum. "
+        "Inserts shorter than cycles are completed with the adapter when configured."
     ),
     "quality": (
         "Quality-score model assigned to every read. Constant uses a fixed score, "
@@ -151,7 +163,7 @@ FASTQ_HELP = {
     "quality_value": "Fixed Phred score used by the constant model.",
     "quality_scores": (
         "Comma or space separated Phred scores. The profile is repeated and its last "
-        "value is extended to the read length."
+        "value is extended to the total read length, including adapter read-through."
     ),
     "quality_min": "Lower bound for sampled Phred scores.",
     "quality_max": "Upper bound for sampled Phred scores.",
@@ -163,7 +175,8 @@ FASTQ_HELP = {
     ),
     "simulate_errors": (
         "Inject substitutions into FASTQ reads with probability derived from each "
-        "base quality. FASTA, genome and aligned outputs remain error-free."
+        "base quality. FASTA, genome and aligned outputs remain error-free, and "
+        "3-prime adapter bases are not mutated."
     ),
     "compressed": "Write the FASTQ files with gzip compression (.gz).",
 }
@@ -242,6 +255,7 @@ READS_HELP = {
         "while the charts summarize every read in the file."
     ),
     "filter": "Restrict the table to R1 or R2 reads and to a specific alignment group.",
+    "adapter_filter": "Show only reads that contain 3-prime adapter read-through.",
     "detail": (
         "Full sequence, ASCII quality string and Phred scores of the selected read. "
         "Paired-end records also show the fragment coordinates."

@@ -264,19 +264,36 @@ def validate_fastq_spec(spec: FastqSpec, molecule_key: str) -> list[ValidationIs
         )
         return issues
     limit = quality_max(spec.encoding)
+    adapter = spec.adapter_3prime.strip().upper()
 
-    if spec.paired_end:
-        if spec.read_length is None:
+    if adapter:
+        if spec.cycles is None:
             issues.append(
                 ValidationIssue(
-                    "fastq.read_length",
-                    "read length is required for paired-end FASTQ",
+                    "fastq.adapter_3prime",
+                    "cycles is required when adapter_3prime is configured",
                 )
             )
-        elif spec.read_length < 1:
+        invalid = molecule.invalid_symbols(adapter)
+        if invalid:
             issues.append(
-                ValidationIssue("fastq.read_length", "must be at least 1")
+                ValidationIssue(
+                    "fastq.adapter_3prime",
+                    f"contains symbols outside the {molecule.label} alphabet: "
+                    f"{', '.join(invalid)}",
+                )
             )
+
+    if spec.paired_end:
+        if spec.cycles is None:
+            issues.append(
+                ValidationIssue(
+                    "fastq.cycles",
+                    "cycles is required for paired-end FASTQ",
+                )
+            )
+        elif spec.cycles < 1:
+            issues.append(ValidationIssue("fastq.cycles", "must be at least 1"))
         if spec.pairs_per_sequence < 1:
             issues.append(
                 ValidationIssue("fastq.pairs_per_sequence", "must be at least 1")
@@ -299,15 +316,41 @@ def validate_fastq_spec(spec: FastqSpec, molecule_key: str) -> list[ValidationIs
                     "must be between insert_size.min and insert_size.max",
                 )
             )
-        if spec.read_length is not None and spec.insert_min < spec.read_length:
+        if spec.cycles is not None and spec.insert_min < spec.cycles:
+            if not adapter:
+                issues.append(
+                    ValidationIssue(
+                        "fastq.insert_size.min",
+                        "cannot be lower than cycles when adapter_3prime is empty",
+                    )
+                )
+            else:
+                needed = spec.cycles - spec.insert_min
+                if len(adapter) < needed:
+                    issues.append(
+                        ValidationIssue(
+                            "fastq.adapter_3prime",
+                            f"must be at least {needed} bases to cover the "
+                            "shortest insert (cycles - insert_size.min)",
+                        )
+                    )
+    else:
+        if spec.cycles is not None and spec.cycles < 1:
+            issues.append(ValidationIssue("fastq.cycles", "must be at least 1"))
+        if (
+            adapter
+            and spec.cycles is not None
+            and len(adapter) < spec.cycles - 1
+        ):
             issues.append(
                 ValidationIssue(
-                    "fastq.insert_size.min",
-                    "cannot be lower than the read length",
+                    "fastq.adapter_3prime",
+                    "the final split read may need up to "
+                    f"{spec.cycles - 1} adapter bases; the current adapter has "
+                    f"{len(adapter)}. Short final segments may fail.",
+                    WARNING,
                 )
             )
-    elif spec.read_length is not None and spec.read_length < 1:
-        issues.append(ValidationIssue("fastq.read_length", "must be at least 1"))
 
     issues.extend(_validate_quality(spec, limit))
 
@@ -316,7 +359,8 @@ def validate_fastq_spec(spec: FastqSpec, molecule_key: str) -> list[ValidationIs
             ValidationIssue(
                 "fastq.simulate_errors",
                 "Simulated errors are written only to FASTQ reads; FASTA, genome "
-                "and aligned outputs keep the error-free sequences.",
+                "and aligned outputs keep the error-free sequences, and 3' "
+                "adapter bases are not mutated.",
                 WARNING,
             )
         )

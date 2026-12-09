@@ -64,17 +64,17 @@ class FastamodellerCli:
         if version == "unknown":
             raise GeneratorUnavailable(
                 "The fastamodeller command line tool could not be executed.\n"
-                "Install it with: pip install 'fastamodeller>=1.4.0'"
+                "Install it with: pip install 'fastamodeller>=1.5.0'"
             )
         try:
             parts = tuple(int(part) for part in version.split(".")[:2])
         except ValueError:
             parts = (0, 0)
-        if parts < (1, 4):
+        if parts < (1, 5):
             if is_frozen():
                 hint = (
                     "This SeqModeller build bundles fastamodeller. Reinstall "
-                    "SeqModeller with a build that includes fastamodeller 1.4.0 "
+                    "SeqModeller with a build that includes fastamodeller 1.5.0 "
                     "or newer."
                 )
             else:
@@ -82,10 +82,10 @@ class FastamodellerCli:
                     "The app is running with this interpreter:\n"
                     f"  {sys.executable}\n"
                     "Install a compatible version into that environment with:\n"
-                    f"  {sys.executable} -m pip install --upgrade 'fastamodeller>=1.4.0'"
+                    f"  {sys.executable} -m pip install --upgrade 'fastamodeller>=1.5.0'"
                 )
             raise GeneratorUnavailable(
-                f"SeqModeller requires fastamodeller 1.4.0 or newer (found {version}).\n"
+                f"SeqModeller requires fastamodeller 1.5.0 or newer (found {version}).\n"
                 f"{hint}\n"
                 "If you use pipx, conda or a launcher with a different PATH, "
                 "point FASTAMODELLER_BIN to a compatible fastamodeller executable."
@@ -460,7 +460,7 @@ class FastamodellerCli:
         if not candidates:
             raise GeneratorUnavailable(
                 "The fastamodeller command line tool was not found.\n"
-                "Install it with: pip install 'fastamodeller>=1.4.0'"
+                "Install it with: pip install 'fastamodeller>=1.5.0'"
             )
         self._command = self._select_candidate(candidates)
         return self._command

@@ -418,3 +418,41 @@ def test_open_cohort_document_wrapper(qapp, tmp_path, monkeypatch):
     assert not window.cohort_badge.isHidden()
     window.state.dirty = False
     window.close()
+
+
+def test_fastq_editor_cycles_and_adapter(qapp, tmp_path, monkeypatch):
+    _patch_questions(monkeypatch)
+    window = MainWindow(FakeService(), SessionStore(tmp_path / "session.json"), draft_path=tmp_path / "draft.json")
+    window.auto_preview.setChecked(False)
+    labels = [window.sidebar.item(i).text() for i in range(window.sidebar.count())]
+    window.sidebar.setCurrentRow(labels.index("FASTQ · off"))
+    editor = window.fastq_editor
+    editor.enable.setChecked(True)
+    assert editor.adapter_row.isHidden()
+
+    editor.split.setChecked(True)
+    assert not editor.adapter_row.isHidden()
+    editor.cycles.setValue(150)
+    assert window.state.fastq.cycles == 150
+
+    editor.insert_min.setValue(50)
+    editor.layout_combo.setCurrentIndex(editor.layout_combo.findData("paired"))
+    assert editor.insert_min.value() >= 150
+    assert window.state.fastq.insert_min >= 150
+
+    editor.adapter.setText("AGATCGGAAG")
+    assert window.state.fastq.adapter_3prime == "AGATCGGAAG"
+    editor.insert_min.setValue(100)
+    assert window.state.fastq.insert_min == 100
+
+    editor.adapter.setText("")
+    assert window.state.fastq.adapter_3prime == ""
+    assert editor.insert_min.value() >= 150
+
+    editor.layout_combo.setCurrentIndex(editor.layout_combo.findData("single"))
+    editor.split.setChecked(False)
+    assert window.state.fastq.cycles is None
+    assert window.state.fastq.adapter_3prime == ""
+    assert editor.adapter_row.isHidden()
+    window.state.dirty = False
+    window.close()

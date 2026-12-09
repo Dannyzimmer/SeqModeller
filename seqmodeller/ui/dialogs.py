@@ -150,7 +150,7 @@ class ConvertFastqDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("Convert FASTA to FASTQ")
         self.resize(620, 640)
-        self._spec = FastqSpec(enabled=True, paired_end=False, read_length=None)
+        self._spec = FastqSpec(enabled=True, paired_end=False, cycles=None)
         layout = QVBoxLayout(self)
         intro = QLabel(
             "Convert an existing FASTA file to single-end or paired-end FASTQ "

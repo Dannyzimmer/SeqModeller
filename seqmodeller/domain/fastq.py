@@ -27,7 +27,7 @@ class FastqSpec:
 
     enabled: bool = False
     paired_end: bool = False
-    read_length: int | None = None
+    cycles: int | None = None
     pairs_per_sequence: int = 1
     insert_min: int = 200
     insert_max: int = 400
@@ -40,8 +40,18 @@ class FastqSpec:
     quality_mean: float = 35.0
     quality_sd: float = 3.0
     simulate_errors: bool = False
+    adapter_3prime: str = ""
     encoding: str = DEFAULT_ENCODING
     compressed: bool = False
+
+    @property
+    def read_length(self) -> int | None:
+        """Compatibility alias for the former ``read_length`` setting."""
+        return self.cycles
+
+    @read_length.setter
+    def read_length(self, value: int | None) -> None:
+        self.cycles = value
 
     @property
     def encoding_limit(self) -> int:
@@ -51,15 +61,18 @@ class FastqSpec:
     def summary(self) -> str:
         if not self.enabled:
             return "off"
-        if self.paired_end:
-            return "paired-end"
-        return "single-end"
+        text = "paired-end" if self.paired_end else "single-end"
+        if self.cycles is not None:
+            text += f" · {self.cycles} cycles"
+        if self.adapter_3prime:
+            text += " · adapter"
+        return text
 
     def copy(self) -> FastqSpec:
         return FastqSpec(
             enabled=self.enabled,
             paired_end=self.paired_end,
-            read_length=self.read_length,
+            cycles=self.cycles,
             pairs_per_sequence=self.pairs_per_sequence,
             insert_min=self.insert_min,
             insert_max=self.insert_max,
@@ -72,6 +85,7 @@ class FastqSpec:
             quality_mean=self.quality_mean,
             quality_sd=self.quality_sd,
             simulate_errors=self.simulate_errors,
+            adapter_3prime=self.adapter_3prime,
             encoding=self.encoding,
             compressed=self.compressed,
         )
@@ -93,12 +107,15 @@ class FastqSpec:
             quality["max"] = self.quality_max
         result: dict[str, object] = {
             "quality": quality,
-            "read_length": self.read_length,
+            "cycles": self.cycles,
             "paired_end": self.paired_end,
             "pairs_per_sequence": self.pairs_per_sequence,
             "simulate_errors": self.simulate_errors,
             "encoding": self.encoding,
         }
+        adapter = self.adapter_3prime.strip().upper()
+        if adapter:
+            result["adapter_3prime"] = adapter
         if self.paired_end:
             result["insert_size"] = {
                 "min": self.insert_min,

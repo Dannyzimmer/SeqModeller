@@ -166,6 +166,8 @@ class RunService:
                 fastq_r1_path,
                 fastq_r2_path,
                 encoding=state.fastq.encoding,
+                cycles=state.fastq.cycles,
+                adapter_3prime=state.fastq.adapter_3prime,
             )
         return RunResult(
             seed=outcome.seed or 0,
@@ -402,6 +404,8 @@ class RunService:
                 outcome.fastq_r1_path,
                 outcome.fastq_r2_path,
                 encoding=state.fastq.encoding,
+                cycles=state.fastq.cycles,
+                adapter_3prime=state.fastq.adapter_3prime,
             )
         return RunResult(
             seed=outcome.seed or 0,
