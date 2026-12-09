@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PyQt6.QtCore import pyqtSignal
+from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -16,6 +16,7 @@ from PyQt6.QtWidgets import (
     QInputDialog,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPushButton,
     QSpinBox,
     QStackedWidget,
@@ -27,8 +28,20 @@ from PyQt6.QtWidgets import (
 )
 
 from ..domain.fastq import DEFAULT_PROFILE, FastqSpec, quality_max
-from ..domain.models import AlignmentGroup, InsertSpec, ReferenceSpec, RepeatSpec, SequenceBatch
+from ..domain.models import (
+    SAMPLE_METADATA_KEYS,
+    SAMPLE_SEED_INDEPENDENT,
+    SAMPLE_SEED_SHARED,
+    AlignmentGroup,
+    AppState,
+    InsertSpec,
+    ReferenceSpec,
+    RepeatSpec,
+    SampleSpec,
+    SequenceBatch,
+)
 from ..domain.molecules import Molecule, get_molecule
+from ..services.cohort import read_samples_csv, write_samples_csv
 from .help import (
     ALIGNMENT_HELP,
     BATCH_HELP,
@@ -37,6 +50,7 @@ from .help import (
     INSERT_HELP,
     REFERENCE_HELP,
     REPEAT_HELP,
+    SAMPLE_HELP,
 )
 from .models import CompositionTableModel
 from .widgets import (
@@ -632,7 +646,10 @@ class GroupEditor(QWidget):
         self.count = QSpinBox()
         self.count.setRange(1, 1_000_000)
         add_help_row(form, "Group ID", self.group_id, "Group ID", ALIGNMENT_HELP["group_id"])
-        add_help_row(form, "Sequences", self.count, "Sequence count", ALIGNMENT_HELP["count"])
+        self.count_row = add_help_row(
+            form, "Sequences", self.count, "Sequence count", ALIGNMENT_HELP["count"]
+        )
+        self.count_label = form.labelForField(self.count_row)
         self.use_locus = QCheckBox("Use a specific locus")
         add_help_row(form, "", self.use_locus, "Specific locus", ALIGNMENT_HELP["use_locus"])
         self.region_min = QSpinBox()
@@ -722,6 +739,14 @@ class GroupEditor(QWidget):
                 ("Mean", self.gap_mean, "Gap mean", ALIGNMENT_HELP["gap_mean"]),
             ],
         )
+        self.cohort_note = QLabel(
+            "Counts are defined per sample in the Samples editor. This value is "
+            "the default used when a new sample is created."
+        )
+        self.cohort_note.setObjectName("Muted")
+        self.cohort_note.setWordWrap(True)
+        self.cohort_note.setVisible(False)
+        form.addRow(self.cohort_note)
         layout.addWidget(basic)
         composition_box = QGroupBox("Group composition")
         composition_layout = QVBoxLayout(composition_box)
@@ -796,6 +821,16 @@ class GroupEditor(QWidget):
         widget.setVisible(visible)
         if label is not None:
             label.setVisible(visible)
+
+    def set_cohort_mode(self, enabled: bool) -> None:
+        self.cohort_note.setVisible(enabled)
+        if self.count_label is not None:
+            self.count_label.setText("Default count" if enabled else "Sequences")
+        self.count.setToolTip(
+            "Default count for new samples; existing samples keep their own counts."
+            if enabled
+            else ALIGNMENT_HELP["count"]
+        )
 
     def _save(self, *_args) -> None:
         if self._loading or self._group is None:
@@ -1196,3 +1231,411 @@ def _parse_scores(text: str) -> list[int]:
         except ValueError:
             continue
     return values or list(DEFAULT_PROFILE)
+
+
+class SamplesEditor(QWidget):
+    """Editor for cohort samples and their per-group counts."""
+
+    changed = pyqtSignal()
+    structure_changed = pyqtSignal()
+
+    FIXED_COLUMNS = [
+        "Sample ID",
+        "Sample",
+        "Condition",
+        "Timepoint",
+        "Replica",
+        "Seed",
+    ]
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._state: AppState | None = None
+        self._loading = False
+        layout = QVBoxLayout(self)
+        box = QGroupBox("Cohort samples")
+        box_layout = QVBoxLayout(box)
+        intro = QLabel(SAMPLE_HELP["intro"])
+        intro.setWordWrap(True)
+        box_layout.addWidget(intro)
+        seed_row = QHBoxLayout()
+        seed_row.addWidget(QLabel("Sample seeds"))
+        self.seed_mode = QComboBox()
+        self.seed_mode.addItem("Shared base seed", SAMPLE_SEED_SHARED)
+        self.seed_mode.addItem("Independent per sample", SAMPLE_SEED_INDEPENDENT)
+        self.seed_mode.setToolTip(SAMPLE_HELP["seed_mode"])
+        self.seed_mode.currentIndexChanged.connect(self._seed_mode_changed)
+        seed_row.addWidget(self.seed_mode, 1)
+        seed_row.addWidget(InfoButton("Sample seeds", SAMPLE_HELP["seed_mode"], self))
+        box_layout.addLayout(seed_row)
+
+        self.table = QTableWidget()
+        self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        self.table.setAlternatingRowColors(True)
+        self.table.verticalHeader().setVisible(False)
+        self.table.horizontalHeader().setStretchLastSection(False)
+        self.table.setToolTip(SAMPLE_HELP["table"])
+        self.table.itemChanged.connect(self._table_changed)
+        self.table.itemSelectionChanged.connect(self._selection_changed)
+        box_layout.addWidget(self.table, 1)
+
+        buttons = QHBoxLayout()
+        self.add_button = QPushButton("Add sample")
+        self.duplicate_button = QPushButton("Duplicate")
+        self.remove_button = QPushButton("Remove")
+        self.import_button = QPushButton("Import CSV…")
+        self.export_button = QPushButton("Export CSV…")
+        for button, tooltip in (
+            (self.add_button, SAMPLE_HELP["add"]),
+            (self.duplicate_button, SAMPLE_HELP["duplicate"]),
+            (self.remove_button, SAMPLE_HELP["remove"]),
+            (self.import_button, SAMPLE_HELP["import"]),
+            (self.export_button, SAMPLE_HELP["export"]),
+        ):
+            button.setToolTip(tooltip)
+            buttons.addWidget(button)
+        buttons.addStretch(1)
+        box_layout.addLayout(buttons)
+        self.add_button.clicked.connect(self._add_sample)
+        self.duplicate_button.clicked.connect(self._duplicate_sample)
+        self.remove_button.clicked.connect(self._remove_sample)
+        self.import_button.clicked.connect(self._import_csv)
+        self.export_button.clicked.connect(self._export_csv)
+
+        self.note = QLabel(
+            "A count of 0 omits the group for that sample. The reference genome "
+            "is generated once and shared by every sample."
+        )
+        self.note.setObjectName("Muted")
+        self.note.setWordWrap(True)
+        box_layout.addWidget(self.note)
+        layout.addWidget(box, 2)
+
+        metadata_box = QGroupBox("Sample metadata")
+        metadata_layout = QVBoxLayout(metadata_box)
+        self.metadata_table = QTableWidget(0, 2)
+        self.metadata_table.setHorizontalHeaderLabels(["Key", "Value"])
+        self.metadata_table.verticalHeader().setVisible(False)
+        self.metadata_table.horizontalHeader().setStretchLastSection(True)
+        self.metadata_table.setToolTip(SAMPLE_HELP["metadata"])
+        self.metadata_table.itemChanged.connect(self._metadata_changed)
+        metadata_layout.addWidget(self.metadata_table)
+        metadata_buttons = QHBoxLayout()
+        self.add_metadata_button = QPushButton("Add metadata")
+        self.remove_metadata_button = QPushButton("Remove")
+        metadata_buttons.addWidget(self.add_metadata_button)
+        metadata_buttons.addWidget(self.remove_metadata_button)
+        metadata_buttons.addStretch(1)
+        metadata_layout.addLayout(metadata_buttons)
+        self.add_metadata_button.clicked.connect(self._add_metadata)
+        self.remove_metadata_button.clicked.connect(self._remove_metadata)
+        layout.addWidget(metadata_box, 1)
+
+    def set_state(self, state: AppState) -> None:
+        self._state = state
+        self._loading = True
+        self.seed_mode.setCurrentIndex(
+            max(0, self.seed_mode.findData(state.sample_seed_mode))
+        )
+        self._rebuild_table()
+        self._loading = False
+        self._selection_changed()
+
+    def current_sample_id(self) -> str:
+        if self._state is None:
+            return ""
+        row = self.table.currentRow()
+        if 0 <= row < len(self._state.samples):
+            return self._state.samples[row].sample_id
+        return ""
+
+    def select_sample(self, sample_id: str) -> None:
+        if self._state is None:
+            return
+        for row, sample in enumerate(self._state.samples):
+            if sample.sample_id == sample_id:
+                self.table.selectRow(row)
+                return
+
+    def _group_columns(self) -> list[str]:
+        if self._state is None:
+            return []
+        return [group.group_id for group in self._state.groups]
+
+    def _rebuild_table(self) -> None:
+        if self._state is None:
+            return
+        columns = [*self.FIXED_COLUMNS, *self._group_columns()]
+        self.table.blockSignals(True)
+        self.table.clear()
+        self.table.setColumnCount(len(columns))
+        self.table.setHorizontalHeaderLabels(columns)
+        self.table.setRowCount(len(self._state.samples))
+        for row, sample in enumerate(self._state.samples):
+            values = [
+                sample.sample_id,
+                sample.metadata.get("sample", ""),
+                sample.metadata.get("condition", ""),
+                sample.metadata.get("timepoint", ""),
+                sample.metadata.get("replica", ""),
+                sample.seed if sample.seed is not None else "",
+            ]
+            for column, value in enumerate(values):
+                self.table.setItem(row, column, QTableWidgetItem(str(value)))
+            for offset, group in enumerate(self._state.groups, start=len(self.FIXED_COLUMNS)):
+                item = QTableWidgetItem(str(sample.count_for(group.group_id)))
+                item.setTextAlignment(
+                    Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+                )
+                item.setToolTip(SAMPLE_HELP["counts"])
+                self.table.setItem(row, offset, item)
+        set_header_tooltips(
+            self.table,
+            {
+                len(self.FIXED_COLUMNS) + index: SAMPLE_HELP["counts"]
+                for index in range(len(self._group_columns()))
+            },
+        )
+        for column in range(len(self.FIXED_COLUMNS)):
+            self.table.setColumnWidth(column, 110 if column else 130)
+        self.table.blockSignals(False)
+
+    def _selected_sample(self) -> SampleSpec | None:
+        if self._state is None:
+            return None
+        row = self.table.currentRow()
+        if 0 <= row < len(self._state.samples):
+            return self._state.samples[row]
+        return None
+
+    def _table_changed(self, item: QTableWidgetItem) -> None:
+        if self._loading or self._state is None:
+            return
+        row = item.row()
+        if not 0 <= row < len(self._state.samples):
+            return
+        sample = self._state.samples[row]
+        column = item.column()
+        if column == 0:
+            sample.sample_id = item.text().strip()
+        elif column in (1, 2, 3, 4):
+            key = ("sample", "condition", "timepoint", "replica")[column - 1]
+            sample.metadata[key] = item.text().strip()
+        elif column == 5:
+            text = item.text().strip()
+            if text:
+                try:
+                    sample.seed = int(text)
+                except ValueError:
+                    self._revert_item(item, sample.seed if sample.seed is not None else "")
+            else:
+                sample.seed = None
+        else:
+            groups = self._state.groups
+            index = column - len(self.FIXED_COLUMNS)
+            if not 0 <= index < len(groups):
+                return
+            group = groups[index]
+            text = item.text().strip()
+            try:
+                count = int(text)
+            except ValueError:
+                self._revert_item(item, sample.count_for(group.group_id))
+                return
+            if count < 0:
+                self._revert_item(item, sample.count_for(group.group_id))
+                return
+            sample.group_counts[group.group_id] = count
+        self.changed.emit()
+
+    def _revert_item(self, item: QTableWidgetItem, value: object) -> None:
+        self._loading = True
+        item.setText(str(value))
+        self._loading = False
+
+    def _selection_changed(self) -> None:
+        sample = self._selected_sample()
+        enabled = sample is not None
+        self.metadata_table.setEnabled(enabled)
+        self.add_metadata_button.setEnabled(enabled)
+        self.remove_metadata_button.setEnabled(enabled)
+        self._load_metadata(sample)
+
+    def _load_metadata(self, sample: SampleSpec | None) -> None:
+        self._loading = True
+        self.metadata_table.setRowCount(0)
+        if sample is not None:
+            extras = [
+                (key, value)
+                for key, value in sample.metadata.items()
+                if key not in SAMPLE_METADATA_KEYS
+            ]
+            self.metadata_table.setRowCount(len(extras))
+            for row, (key, value) in enumerate(extras):
+                self.metadata_table.setItem(row, 0, QTableWidgetItem(key))
+                self.metadata_table.setItem(row, 1, QTableWidgetItem(value))
+        self._loading = False
+
+    def _metadata_changed(self, item: QTableWidgetItem) -> None:
+        if self._loading:
+            return
+        sample = self._selected_sample()
+        if sample is None:
+            return
+        row = item.row()
+        key_item = self.metadata_table.item(row, 0)
+        value_item = self.metadata_table.item(row, 1)
+        if key_item is None:
+            return
+        key = key_item.text().strip()
+        if not key or key in SAMPLE_METADATA_KEYS:
+            return
+        sample.metadata[key] = value_item.text() if value_item is not None else ""
+        self.changed.emit()
+
+    def _add_metadata(self) -> None:
+        sample = self._selected_sample()
+        if sample is None:
+            return
+        key, accepted = QInputDialog.getText(self, "Metadata", "Key:")
+        key = key.strip()
+        if not accepted or not key or key in SAMPLE_METADATA_KEYS:
+            return
+        if key in sample.metadata:
+            return
+        sample.metadata[key] = ""
+        self._load_metadata(sample)
+        self.changed.emit()
+
+    def _remove_metadata(self) -> None:
+        sample = self._selected_sample()
+        row = self.metadata_table.currentRow()
+        if sample is None or row < 0:
+            return
+        key_item = self.metadata_table.item(row, 0)
+        if key_item is None:
+            return
+        sample.metadata.pop(key_item.text().strip(), None)
+        self._load_metadata(sample)
+        self.changed.emit()
+
+    def _seed_mode_changed(self, *_args) -> None:
+        if self._loading or self._state is None:
+            return
+        self._state.sample_seed_mode = str(self.seed_mode.currentData())
+        self.changed.emit()
+
+    def _unique_id(self, base: str) -> str:
+        if self._state is None:
+            return base
+        existing = {sample.sample_id for sample in self._state.samples}
+        if base not in existing:
+            return base
+        index = 2
+        while f"{base}_{index}" in existing:
+            index += 1
+        return f"{base}_{index}"
+
+    def _add_sample(self) -> None:
+        if self._state is None:
+            return
+        sample = self._state.new_sample(
+            self._unique_id("sample"), default_counts=True
+        )
+        self._state.add_sample(sample)
+        self._rebuild_table()
+        self.select_sample(sample.sample_id)
+        self.structure_changed.emit()
+        self.changed.emit()
+
+    def _duplicate_sample(self) -> None:
+        if self._state is None:
+            return
+        source = self._selected_sample()
+        if source is None:
+            return
+        copy = source.copy()
+        copy.sample_id = self._unique_id(f"{source.sample_id}_copy")
+        self._state.add_sample(copy)
+        self._rebuild_table()
+        self.select_sample(copy.sample_id)
+        self.structure_changed.emit()
+        self.changed.emit()
+
+    def _remove_sample(self) -> None:
+        if self._state is None:
+            return
+        sample = self._selected_sample()
+        if sample is None:
+            return
+        reply = QMessageBox.question(
+            self,
+            "Remove sample",
+            f"Remove sample '{sample.sample_id}'?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        self._state.remove_sample(sample.sample_id)
+        self._rebuild_table()
+        self.structure_changed.emit()
+        self.changed.emit()
+
+    def _import_csv(self) -> None:
+        if self._state is None:
+            return
+        path, _selected = QFileDialog.getOpenFileName(
+            self,
+            "Import sample sheet",
+            str(Path.home()),
+            "CSV files (*.csv *.tsv);;All files (*)",
+        )
+        if not path:
+            return
+        samples, errors = read_samples_csv(
+            path, [group.group_id for group in self._state.groups]
+        )
+        if errors:
+            QMessageBox.warning(
+                self, "Sample sheet", "\n".join(errors[:10])
+            )
+            return
+        ids = [sample.sample_id for sample in samples]
+        if len(ids) != len(set(ids)):
+            QMessageBox.warning(
+                self,
+                "Sample sheet",
+                "The sample sheet contains duplicate sample IDs.",
+            )
+            return
+        if self._state.samples:
+            reply = QMessageBox.question(
+                self,
+                "Replace samples",
+                "Replace the current samples with the imported sheet?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+        self._state.samples = samples
+        self._rebuild_table()
+        self.structure_changed.emit()
+        self.changed.emit()
+
+    def _export_csv(self) -> None:
+        if self._state is None:
+            return
+        path, _selected = QFileDialog.getSaveFileName(
+            self,
+            "Export sample sheet",
+            "samples.csv",
+            "CSV files (*.csv)",
+        )
+        if not path:
+            return
+        if not path.lower().endswith(".csv"):
+            path += ".csv"
+        write_samples_csv(self._state, path)

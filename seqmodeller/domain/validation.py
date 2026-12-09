@@ -456,7 +456,7 @@ _GROUP_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
 
 
 def _validate_alignment_group(
-    group, molecule_key: str, index: int
+    group, molecule_key: str, index: int, *, count_checks: bool = True
 ) -> list[ValidationIssue]:
     from .models import AlignmentGroup
 
@@ -470,7 +470,7 @@ def _validate_alignment_group(
                 "may only contain letters, numbers, '.', '_', ':' and '-'",
             )
         )
-    if group.count < 1:
+    if count_checks and group.count < 1:
         issues.append(ValidationIssue(f"{path}.count", "must be at least 1"))
     for field, value in (
         ("identity", group.identity),
@@ -489,14 +489,18 @@ def _validate_alignment_group(
                 "must contain at least two symbols to introduce substitutions",
             )
         )
-    if group.variable_positions > 0 and group.count == 1:
+    if count_checks and group.variable_positions > 0 and group.count == 1:
         issues.append(
             ValidationIssue(
                 f"{path}.variable_positions",
                 "must be 0 when count is 1",
             )
         )
-    if group.count > 1 and group.variable_positions > 0:
+    if (
+        count_checks
+        and group.count > 1
+        and group.variable_positions > 0
+    ):
         divergence = 1.0 - group.identity
         minimum_divergence = group.variable_positions / group.count
         maximum_divergence = 1.0 - minimum_divergence
@@ -572,6 +576,98 @@ def _validate_alignment_group(
     return issues
 
 
+_SAMPLE_ID_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+
+
+def validate_cohort(state: AppState) -> list[ValidationIssue]:
+    """Validate per-sample identifiers, counts and seed settings."""
+    issues: list[ValidationIssue] = []
+    if state.mode != "alignment" or not state.samples:
+        return issues
+    if not any(sample.enabled for sample in state.samples):
+        issues.append(
+            ValidationIssue("samples", "enable at least one sample")
+        )
+    group_ids = {group.group_id for group in state.groups}
+    seen: set[str] = set()
+    for index, sample in enumerate(state.samples):
+        path = f"samples[{sample.sample_id or index}]"
+        if not sample.sample_id or not _SAMPLE_ID_RE.fullmatch(sample.sample_id):
+            issues.append(
+                ValidationIssue(
+                    f"{path}.sample_id",
+                    "must be non-empty and may only contain letters, numbers, "
+                    "'.', '_' and '-'",
+                )
+            )
+        if sample.sample_id in seen:
+            issues.append(
+                ValidationIssue(
+                    f"{path}.sample_id",
+                    f"duplicate sample id '{sample.sample_id}'",
+                )
+            )
+        seen.add(sample.sample_id)
+        if sample.seed is not None and sample.seed < 0:
+            issues.append(
+                ValidationIssue(f"{path}.seed", "must be zero or greater")
+            )
+        for group_id, count in sample.group_counts.items():
+            if group_id not in group_ids:
+                issues.append(
+                    ValidationIssue(
+                        f"{path}.group_counts.{group_id}",
+                        "does not match an alignment group",
+                        WARNING,
+                    )
+                )
+            if count < 0:
+                issues.append(
+                    ValidationIssue(
+                        f"{path}.group_counts.{group_id}",
+                        "must be zero or greater",
+                    )
+                )
+        if not sample.enabled:
+            continue
+        counts = state.sample_counts(sample)
+        if sum(counts.values()) <= 0:
+            issues.append(
+                ValidationIssue(
+                    path,
+                    "define at least one group count greater than zero",
+                )
+            )
+        for group in state.groups:
+            count = sample.count_for(group.group_id)
+            if count <= 0 or group.variable_positions <= 0:
+                continue
+            if count == 1:
+                issues.append(
+                    ValidationIssue(
+                        f"{path}.group_counts.{group.group_id}",
+                        "variable_positions must be 0 for a single sequence",
+                    )
+                )
+                continue
+            divergence = 1.0 - group.identity
+            minimum_divergence = group.variable_positions / count
+            maximum_divergence = 1.0 - minimum_divergence
+            if (
+                divergence < minimum_divergence - 1e-12
+                or divergence > maximum_divergence + 1e-12
+            ):
+                issues.append(
+                    ValidationIssue(
+                        f"{path}.group_counts.{group.group_id}",
+                        "identity and variable_positions are incompatible for "
+                        f"{count} sequences; 1 - identity must be between "
+                        f"{minimum_divergence:.4f} and {maximum_divergence:.4f}",
+                    )
+                )
+    return issues
+
+
 def validate_alignment_state(state: AppState) -> list[ValidationIssue]:
     issues: list[ValidationIssue] = []
     molecule_key = state.settings.molecule
@@ -628,7 +724,14 @@ def validate_alignment_state(state: AppState) -> list[ValidationIssue]:
                 )
             )
         seen.add(group.group_id)
-        issues.extend(_validate_alignment_group(group, molecule_key, index))
+        issues.extend(
+            _validate_alignment_group(
+                group,
+                molecule_key,
+                index,
+                count_checks=not state.samples,
+            )
+        )
 
     if state.reference.source == "generate" and state.reference.batches:
         available = state.generated_reference_contigs()
@@ -650,6 +753,7 @@ def validate_alignment_state(state: AppState) -> list[ValidationIssue]:
                         f"contigs: {listing or 'none'}",
                     )
                 )
+    issues.extend(validate_cohort(state))
     return issues
 
 

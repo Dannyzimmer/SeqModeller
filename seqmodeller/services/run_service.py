@@ -7,12 +7,25 @@ import secrets
 import threading
 from pathlib import Path
 
-from ..domain.models import MODE_ALIGNMENT, AppState
-from ..domain.results import RunResult
-from ..domain.serialization import state_to_alignment_config, state_to_config
+from ..domain.models import MODE_ALIGNMENT, AppState, SampleSpec
+from ..domain.results import CohortRunResult, RunResult
+from ..domain.serialization import (
+    sample_to_alignment_config,
+    state_to_alignment_config,
+    state_to_config,
+)
+from ..domain.validation import format_issues, has_errors, validate_experiment
+from ..errors import GenerationCancelled, ValidationError
 from .analytics import index_fasta
+from .cohort import (
+    build_manifest,
+    cohort_document,
+    safe_sample_name,
+    write_samples_csv,
+)
 from .fastamodeller_cli import FastamodellerCli, ProgressCallback
 from .fastq_analytics import analyze_fastq
+from .files import atomic_write_json
 from .generator import GenerationRequest
 from .report_parser import parse_alignment_report, parse_random_report
 from .workspace import WorkspaceManager
@@ -63,6 +76,22 @@ class RunService:
 
     def validate(self, state: AppState) -> str:
         if state.mode == MODE_ALIGNMENT:
+            if state.samples:
+                messages: list[str] = []
+                seed = state.settings.seed or 0
+                for sample in state.samples:
+                    if not sample.enabled:
+                        continue
+                    config = sample_to_alignment_config(state, sample, seed)
+                    messages.append(
+                        f"{sample.sample_id}: "
+                        + self.cli.validate_alignments(config)
+                    )
+                if not messages:
+                    raise ValidationError(
+                        "Add at least one enabled sample before validating"
+                    )
+                return "\n".join(messages)
             return self.cli.validate_alignments(state_to_alignment_config(state))
         return self.cli.validate(state_to_config(state))
 
@@ -167,20 +196,13 @@ class RunService:
     ) -> RunResult:
         run_dir = self.workspace.new_run()
         config = state_to_alignment_config(state)
+        config["seed"] = seed
         if sampled:
             config = _sampled_alignment_config(config)
 
-        genome_input: Path | None = None
-        genome_output: Path | None = None
-        if state.reference.source == "fasta":
-            genome_input = Path(state.reference.path).expanduser()
-        else:
-            cache_path = self.workspace.reference_cache_path(state, seed)
-            if cache_path.exists():
-                genome_input = cache_path
-            else:
-                genome_output = cache_path
-
+        genome_input, genome_output = self._reference_paths(state, seed)
+        config_path = run_dir / "config.json"
+        atomic_write_json(config_path, config)
         fastq_r1_path, fastq_r2_path = _fastq_paths(state, run_dir, "queries")
         outcome = self.cli.generate_alignments(
             config,
@@ -193,7 +215,181 @@ class RunService:
             cancel_event=cancel_event,
             progress_callback=progress_callback,
         )
-        sequences, summary = index_fasta(outcome.queries_path, state.settings.molecule)
+        return self._alignment_result(
+            state,
+            outcome,
+            run_dir,
+            sampled,
+            config_path=config_path,
+            genome_path=genome_input or genome_output,
+        )
+
+    def run_cohort(
+        self,
+        state: AppState,
+        *,
+        sampled: bool = False,
+        preview_seed: int | None = None,
+        sample_ids: list[str] | None = None,
+        cancel_event: threading.Event | None = None,
+        progress_callback: ProgressCallback | None = None,
+    ) -> CohortRunResult:
+        validation_state = state
+        if sample_ids:
+            validation_state = copy.deepcopy(state)
+            validation_state.samples = [
+                sample for sample in state.samples if sample.sample_id in sample_ids
+            ]
+        issues = validate_experiment(validation_state)
+        if has_errors(issues):
+            raise ValidationError(format_issues(issues))
+        seed = state.settings.seed
+        if seed is None:
+            seed = preview_seed if preview_seed is not None else secrets.randbits(31)
+        selected = [
+            sample
+            for sample in state.samples
+            if sample.enabled
+            and (not sample_ids or sample.sample_id in sample_ids)
+        ]
+        if not selected:
+            raise ValidationError("Add at least one enabled sample before generating")
+
+        run_dir = self.workspace.new_run()
+        reference_path = self._prepare_reference(
+            state, seed, cancel_event, progress_callback
+        )
+        results: list[RunResult] = []
+        total = len(selected)
+        for index, sample in enumerate(selected, start=1):
+            if cancel_event is not None and cancel_event.is_set():
+                raise GenerationCancelled("Generation cancelled")
+            sample_seed = state.effective_sample_seed(sample, seed)
+            config = sample_to_alignment_config(state, sample, sample_seed)
+            if sampled:
+                config = _sampled_alignment_config(config)
+            sample_dir = run_dir / "samples" / safe_sample_name(sample.sample_id)
+            sample_dir.mkdir(parents=True, exist_ok=True)
+            config_path = sample_dir / "config.json"
+            atomic_write_json(config_path, config)
+            sample_progress = _sample_progress(
+                index, total, sample, progress_callback
+            )
+            fastq_r1_path, fastq_r2_path = _fastq_paths(
+                state, sample_dir, "queries"
+            )
+            outcome = self.cli.generate_alignments(
+                config,
+                workspace=sample_dir,
+                genome_input=reference_path,
+                fastq_r1_path=fastq_r1_path,
+                fastq_r2_path=fastq_r2_path,
+                seed=sample_seed,
+                cancel_event=cancel_event,
+                progress_callback=sample_progress,
+            )
+            results.append(
+                self._alignment_result(
+                    state,
+                    outcome,
+                    sample_dir,
+                    sampled,
+                    sample=sample,
+                    config_path=config_path,
+                    genome_path=reference_path,
+                )
+            )
+            if progress_callback is not None:
+                progress_callback(
+                    index,
+                    total,
+                    f"sample {index}/{total} · {sample.label} · complete",
+                )
+
+        cohort_config_path = run_dir / "cohort_config.json"
+        atomic_write_json(cohort_config_path, cohort_document(state, seed))
+        cohort = CohortRunResult(
+            reference_seed=seed,
+            reference_path=reference_path,
+            workspace=run_dir,
+            samples=results,
+            config_path=cohort_config_path,
+            sampled=sampled,
+            sample_seed_mode=state.sample_seed_mode,
+        )
+        manifest_path = run_dir / "manifest.json"
+        atomic_write_json(
+            manifest_path,
+            build_manifest(
+                cohort,
+                state,
+                base_dir=run_dir,
+                engine_version=self.cli.version(),
+            ),
+        )
+        cohort.manifest_path = manifest_path
+        write_samples_csv(state, run_dir / "samples.csv", samples=selected)
+        return cohort
+
+    def _reference_paths(
+        self, state: AppState, seed: int
+    ) -> tuple[Path | None, Path | None]:
+        if state.reference.source == "fasta":
+            path = Path(state.reference.path).expanduser()
+            if not path.exists():
+                raise ValidationError(f"Reference FASTA not found: {path}")
+            return path, None
+        cache_path = self.workspace.reference_cache_path(state, seed)
+        if cache_path.exists():
+            return cache_path, None
+        return None, cache_path
+
+    def _prepare_reference(
+        self,
+        state: AppState,
+        seed: int,
+        cancel_event: threading.Event | None,
+        progress_callback: ProgressCallback | None,
+    ) -> Path:
+        if state.reference.source == "fasta":
+            path = Path(state.reference.path).expanduser()
+            if not path.exists():
+                raise ValidationError(f"Reference FASTA not found: {path}")
+            return path
+        cache_path = self.workspace.reference_cache_path(state, seed)
+        if cache_path.exists():
+            return cache_path
+        if progress_callback is not None:
+            progress_callback(0, 0, "preparing_reference")
+        reference_state = AppState(
+            settings=state.settings, batches=state.reference.batches
+        )
+        config = state_to_config(reference_state)
+        config["seed"] = seed
+        self.cli.generate(
+            GenerationRequest(
+                config=config,
+                fasta_path=cache_path,
+                seed=seed,
+            ),
+            cancel_event=cancel_event,
+        )
+        return cache_path
+
+    def _alignment_result(
+        self,
+        state: AppState,
+        outcome,
+        run_dir: Path,
+        sampled: bool,
+        *,
+        sample: SampleSpec | None = None,
+        config_path: Path | None = None,
+        genome_path: Path | None = None,
+    ) -> RunResult:
+        sequences, summary = index_fasta(
+            outcome.queries_path, state.settings.molecule
+        )
         aligned_files: dict[str, Path] = {}
         if outcome.aligned_dir.exists():
             for path in sorted(outcome.aligned_dir.glob("*.aligned.fa")):
@@ -215,8 +411,9 @@ class RunService:
             workspace=run_dir,
             queries_path=outcome.queries_path,
             report_path=outcome.report_path,
-            genome_path=outcome.genome_path or genome_input,
+            genome_path=outcome.genome_path or genome_path,
             aligned_dir=outcome.aligned_dir,
+            config_path=config_path,
             aligned_files=aligned_files,
             alignment_report=parse_alignment_report(outcome.report_path),
             sequences=sequences,
@@ -225,7 +422,32 @@ class RunService:
             fastq_r2_path=outcome.fastq_r2_path,
             fastq=state.fastq.copy() if state.fastq.enabled else None,
             fastq_stats=fastq_stats,
+            sample_id=sample.sample_id if sample is not None else "",
+            sample_name=sample.label if sample is not None else "",
+            sample_metadata=dict(sample.metadata) if sample is not None else {},
+            sample_group_counts=(
+                dict(sample.group_counts) if sample is not None else {}
+            ),
         )
+
+
+def _sample_progress(
+    index: int,
+    total: int,
+    sample: SampleSpec,
+    callback: ProgressCallback | None,
+) -> ProgressCallback | None:
+    if callback is None:
+        return None
+    label = f"sample {index}/{total} · {sample.label}"
+
+    def report(done: int, total_steps: int, phase: str) -> None:
+        text = label
+        if phase:
+            text = f"{text} · {phase}"
+        callback(done, total_steps, text)
+
+    return report
 
 
 def _first_group(path: Path) -> str:

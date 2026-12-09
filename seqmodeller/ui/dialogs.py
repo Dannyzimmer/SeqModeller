@@ -24,10 +24,10 @@ from PyQt6.QtWidgets import (
 from ..domain.fastq import FastqSpec
 from ..domain.models import MODE_ALIGNMENT, AppState
 from ..domain.molecules import get_molecule
-from ..domain.results import RunResult
+from ..domain.results import CohortRunResult, RunResult
 from ..domain.validation import format_issues, has_errors, validate_fastq_spec
 from ..paths import resource_path
-from ..services.exporter import ExportOptions
+from ..services.exporter import CohortExportOptions, ExportOptions
 from .editors import FastqEditor
 from .help import CONVERT_HELP, EXPORT_HELP
 from .widgets import add_help_row, with_info
@@ -312,3 +312,110 @@ class ConvertFastqDialog(QDialog):
     def seed_value(self) -> int | None:
         text = self.seed.text().strip()
         return int(text) if text.isdigit() else None
+
+
+class CohortExportDialog(QDialog):
+    """Export a multi-sample cohort with its reproducibility manifests."""
+
+    def __init__(
+        self,
+        cohort: CohortRunResult,
+        state: AppState,
+        default_directory: str,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self._cohort = cohort
+        self._state = state
+        self.setWindowTitle("Export cohort")
+        self.resize(600, 560)
+        layout = QVBoxLayout(self)
+        intro = QLabel(
+            "Export one folder per sample plus the shared reference, the sample "
+            "sheet and the reproducibility manifest."
+        )
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+
+        form = QFormLayout()
+        folder_row = QHBoxLayout()
+        self.destination = QLineEdit(default_directory)
+        browse = QPushButton("Choose…")
+        browse.clicked.connect(self._choose_folder)
+        folder_row.addWidget(self.destination, 1)
+        folder_row.addWidget(browse)
+        form.addRow("Folder", with_info(folder_row, "Export folder", EXPORT_HELP["folder"]))
+        self.prefix = QLineEdit(
+            f"{state.name.replace(' ', '_') or 'cohort'}_cohort"
+        )
+        add_help_row(form, "Folder name", self.prefix, "Cohort folder", EXPORT_HELP["prefix"])
+        self.destination.setToolTip(EXPORT_HELP["folder"])
+        layout.addLayout(form)
+
+        self.sequences = QCheckBox("Sequence FASTA")
+        self.report = QCheckBox("Alignment report")
+        self.config = QCheckBox("Configuration JSON")
+        self.aligned = QCheckBox("Aligned FASTA per group")
+        self.reference = QCheckBox("Reference FASTA")
+        self.fastq = QCheckBox("FASTQ reads (R1/R2)")
+        self.stats = QCheckBox("Statistics CSV")
+        self.samples_csv = QCheckBox("Sample sheet CSV")
+        self.manifest = QCheckBox("Manifest JSON")
+        self.checksums = QCheckBox("SHA-256 checksums in manifest")
+        for widget in (
+            self.sequences,
+            self.report,
+            self.config,
+            self.aligned,
+            self.reference,
+            self.fastq,
+            self.samples_csv,
+            self.manifest,
+        ):
+            widget.setChecked(True)
+        self.stats.setChecked(False)
+        self.checksums.setChecked(False)
+        layout.addWidget(with_info(self.sequences, "Sequence FASTA", EXPORT_HELP["sequences"]))
+        layout.addWidget(with_info(self.report, "Alignment report", EXPORT_HELP["report"]))
+        layout.addWidget(with_info(self.reference, "Reference FASTA", EXPORT_HELP["reference"]))
+        layout.addWidget(with_info(self.aligned, "Aligned FASTA", EXPORT_HELP["aligned"]))
+        layout.addWidget(with_info(self.fastq, "FASTQ reads", EXPORT_HELP["fastq"]))
+        layout.addWidget(with_info(self.config, "Configuration JSON", EXPORT_HELP["config"]))
+        layout.addWidget(with_info(self.stats, "Statistics CSV", EXPORT_HELP["stats"]))
+        layout.addWidget(with_info(self.samples_csv, "Sample sheet", EXPORT_HELP["samples_csv"]))
+        layout.addWidget(with_info(self.manifest, "Manifest", EXPORT_HELP["manifest"]))
+        layout.addWidget(
+            with_info(self.checksums, "Checksums", EXPORT_HELP["checksums"])
+        )
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Cancel
+            | QDialogButtonBox.StandardButton.Save
+        )
+        buttons.button(QDialogButtonBox.StandardButton.Save).setText("Export cohort")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def _choose_folder(self) -> None:
+        path = QFileDialog.getExistingDirectory(
+            self, "Choose export folder", self.destination.text()
+        )
+        if path:
+            self.destination.setText(path)
+
+    def options(self) -> CohortExportOptions:
+        return CohortExportOptions(
+            destination=Path(self.destination.text()).expanduser(),
+            prefix=self.prefix.text().strip() or "cohort",
+            write_sequences=self.sequences.isChecked(),
+            write_report=self.report.isChecked(),
+            write_config=self.config.isChecked(),
+            write_aligned=self.aligned.isChecked(),
+            write_reference=self.reference.isChecked(),
+            write_stats=self.stats.isChecked(),
+            write_fastq=self.fastq.isChecked(),
+            write_samples_csv=self.samples_csv.isChecked(),
+            write_manifest=self.manifest.isChecked(),
+            write_checksums=self.checksums.isChecked(),
+        )

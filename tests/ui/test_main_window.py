@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 from PyQt6.QtWidgets import QMessageBox
 
 from seqmodeller.domain.models import MODE_ALIGNMENT
@@ -77,10 +79,11 @@ def test_alignment_editor_and_sidebar(qapp, tmp_path, monkeypatch):
     assert window.state.mode == MODE_ALIGNMENT
     assert [window.sidebar.item(i).text() for i in range(window.sidebar.count())] == [
         "Reference",
+        "Samples · 0",
         "G1 · 5 seq",
         "FASTQ · off",
     ]
-    window.sidebar.setCurrentRow(1)
+    window.sidebar.setCurrentRow(2)
     assert window.editor_stack.currentWidget() is window.group_editor
     window.group_editor.count.setValue(2)
     assert window.state.groups[0].count == 2
@@ -291,5 +294,127 @@ def test_locus_fields_hide_when_irrelevant(qapp, tmp_path, monkeypatch):
     assert not editor.contig_label.isHidden()
     assert not editor.locus_row.isHidden()
     assert not editor.locus_label.isHidden()
+    window.state.dirty = False
+    window.close()
+
+
+def test_samples_editor_edits_counts_and_updates_cohort(qapp, tmp_path, monkeypatch):
+    _patch_questions(monkeypatch)
+    window = MainWindow(FakeService(), SessionStore(tmp_path / "session.json"), draft_path=tmp_path / "draft.json")
+    window.auto_preview.setChecked(False)
+    window.state = window._new_alignment_state()
+    window._refresh_all()
+    labels = [window.sidebar.item(i).text() for i in range(window.sidebar.count())]
+    window.sidebar.setCurrentRow(labels.index("Samples · 0"))
+    assert window.editor_stack.currentWidget() is window.samples_editor
+    editor = window.samples_editor
+    editor._add_sample()
+    assert len(window.state.samples) == 1
+    assert window.sidebar.item(1).text() == "Samples · 1"
+    assert window.generate_button.text() == "Generate cohort"
+    assert not window.cohort_badge.isHidden()
+    column = len(editor.FIXED_COLUMNS)
+    item = editor.table.item(0, column)
+    item.setText("7")
+    assert window.state.samples[0].group_counts["G1"] == 7
+
+    window.sidebar.setCurrentRow(labels.index("G1 · 5 seq"))
+    assert window.editor_stack.currentWidget() is window.group_editor
+    assert not window.group_editor.cohort_note.isHidden()
+    assert window.group_editor.count_label.text() == "Default count"
+    window.state.dirty = False
+    window.close()
+
+
+def test_cohort_results_tab_and_sample_switch(qapp, tmp_path, monkeypatch):
+    _patch_questions(monkeypatch)
+    from seqmodeller.domain.results import CohortRunResult, RunResult, SummaryStats
+
+    window = MainWindow(FakeService(), SessionStore(tmp_path / "session.json"), draft_path=tmp_path / "draft.json")
+    window.auto_preview.setChecked(False)
+    result_a = RunResult(
+        seed=11,
+        mode="alignment",
+        molecule="dna",
+        sampled=False,
+        workspace=tmp_path,
+        sample_id="sample_a",
+        sample_name="Sample A",
+        sample_metadata={"condition": "tumor"},
+        sample_group_counts={"G1": 4},
+        summary=SummaryStats(total_sequences=4),
+    )
+    result_b = RunResult(
+        seed=11,
+        mode="alignment",
+        molecule="dna",
+        sampled=False,
+        workspace=tmp_path,
+        sample_id="sample_b",
+        sample_name="Sample B",
+        sample_metadata={"condition": "normal"},
+        sample_group_counts={"G1": 2},
+        summary=SummaryStats(total_sequences=2),
+    )
+    cohort = CohortRunResult(
+        reference_seed=11,
+        reference_path=None,
+        workspace=tmp_path,
+        samples=[result_a, result_b],
+    )
+    window._on_cohort_finished(cohort)
+    assert window.results.isTabVisible(window.results.cohort_index)
+    assert window.results.cohort.table.rowCount() == 2
+    assert window.result is result_a
+    window._select_sample("sample_b")
+    assert window.result is result_b
+    assert window._current_sample_id == "sample_b"
+    window.state.dirty = False
+    window.close()
+
+
+def test_save_and_reload_cohort_config(qapp, tmp_path, monkeypatch):
+    _patch_questions(monkeypatch)
+    window = MainWindow(FakeService(), SessionStore(tmp_path / "session.json"), draft_path=tmp_path / "draft.json")
+    window.auto_preview.setChecked(False)
+    window.state = window._new_alignment_state()
+    window.state.samples = [window.state.new_sample("patient_01")]
+    window.state.samples[0].metadata["condition"] = "tumor"
+    window.state.samples[0].group_counts["G1"] = 4
+    window._refresh_all()
+    path = tmp_path / "cohort.json"
+    window.state.current_config_path = str(path)
+    assert window._save_config()
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert saved["seqmodeller"]["samples"][0]["sample_id"] == "patient_01"
+
+    window.state = window._new_random_state()
+    window._refresh_all()
+    window._load_config(path, None)
+    assert window.state.is_cohort
+    assert window.state.samples[0].sample_id == "patient_01"
+    assert window.state.samples[0].metadata["condition"] == "tumor"
+    assert window.state.samples[0].group_counts["G1"] == 4
+    assert not window.cohort_badge.isHidden()
+    window.state.dirty = False
+    window.close()
+
+
+def test_open_cohort_document_wrapper(qapp, tmp_path, monkeypatch):
+    _patch_questions(monkeypatch)
+    from seqmodeller.domain.serialization import state_to_document
+
+    window = MainWindow(FakeService(), SessionStore(tmp_path / "session.json"), draft_path=tmp_path / "draft.json")
+    window.auto_preview.setChecked(False)
+    state = window._new_alignment_state()
+    state.samples = [state.new_sample("cohort_sample")]
+    state.metadata = {"project": "demo"}
+    path = tmp_path / "cohort_config.json"
+    path.write_text(json.dumps(state_to_document(state)), encoding="utf-8")
+    window._load_config(path, None)
+    assert window.state.is_cohort
+    assert window.state.samples[0].sample_id == "cohort_sample"
+    assert window.state.metadata == {"project": "demo"}
+    assert not window.cohort_badge.isHidden()
     window.state.dirty = False
     window.close()

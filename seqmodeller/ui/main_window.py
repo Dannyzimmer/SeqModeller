@@ -42,11 +42,12 @@ from ..domain.models import (
     AppState,
 )
 from ..domain.molecules import MOLECULES, get_molecule
+from ..domain.results import CohortRunResult
 from ..domain.serialization import (
-    config_for_state,
     config_to_state,
     state_from_document,
     state_to_document,
+    state_to_saved_config,
 )
 from ..domain.validation import (
     format_issues,
@@ -55,13 +56,24 @@ from ..domain.validation import (
 )
 from ..errors import ConfigFormatError, GenerationCancelled, OutputError, SeqModellerError
 from ..paths import app_data_dir, app_version, resource_path
-from ..services.exporter import ExportService
+from ..services.exporter import ExportService, safe_prefix
 from ..services.files import atomic_write_json, read_json
 from ..services.run_service import RunService
 from ..services.session import RecentFile, SessionStore
 from .charts import InsightStrip
-from .dialogs import AboutDialog, ConvertFastqDialog, ExportDialog
-from .editors import BatchEditor, FastqEditor, GroupEditor, ReferenceEditor
+from .dialogs import (
+    AboutDialog,
+    CohortExportDialog,
+    ConvertFastqDialog,
+    ExportDialog,
+)
+from .editors import (
+    BatchEditor,
+    FastqEditor,
+    GroupEditor,
+    ReferenceEditor,
+    SamplesEditor,
+)
 from .help import GLOBAL_HELP
 from .results import ResultsPanel
 from .widgets import (
@@ -89,6 +101,9 @@ class RunWorker(QObject):
         sampled: bool,
         preview_seed: int | None,
         cancel_event: threading.Event,
+        *,
+        cohort: bool = False,
+        sample_ids: list[str] | None = None,
     ) -> None:
         super().__init__()
         self._service = service
@@ -96,19 +111,31 @@ class RunWorker(QObject):
         self._sampled = sampled
         self._preview_seed = preview_seed
         self._cancel_event = cancel_event
+        self._cohort = cohort
+        self._sample_ids = sample_ids
 
     def run(self) -> None:
         def report_progress(done: int, total: int, phase: str) -> None:
             self.progress.emit(done, total, phase)
 
         try:
-            result = self._service.run(
-                self._state,
-                sampled=self._sampled,
-                preview_seed=self._preview_seed,
-                cancel_event=self._cancel_event,
-                progress_callback=report_progress,
-            )
+            if self._cohort:
+                result = self._service.run_cohort(
+                    self._state,
+                    sampled=self._sampled,
+                    preview_seed=self._preview_seed,
+                    sample_ids=self._sample_ids,
+                    cancel_event=self._cancel_event,
+                    progress_callback=report_progress,
+                )
+            else:
+                result = self._service.run(
+                    self._state,
+                    sampled=self._sampled,
+                    preview_seed=self._preview_seed,
+                    cancel_event=self._cancel_event,
+                    progress_callback=report_progress,
+                )
         except GenerationCancelled:
             self.cancelled.emit()
         except SeqModellerError as exc:
@@ -186,6 +213,8 @@ class MainWindow(QMainWindow):
         self._draft_path_override = Path(draft_path) if draft_path is not None else None
         self.state = self._load_draft() or self._new_random_state()
         self.result = None
+        self.cohort_result: CohortRunResult | None = None
+        self._current_sample_id = ""
         self._stale = True
         self._running = False
         self._thread: QThread | None = None
@@ -198,6 +227,7 @@ class MainWindow(QMainWindow):
         self._revision = 0
         self._run_revision = 0
         self._current_run_sampled = False
+        self._current_run_cohort = False
         self._contigs: list[str] = []
         self._catalog_path = ""
         self._recent_actions: list[QAction] = []
@@ -364,6 +394,11 @@ class MainWindow(QMainWindow):
         self.fastq_badge.setToolTip("FASTQ sequencing output")
         self.fastq_badge.setMinimumWidth(96)
         toolbar.addWidget(self.fastq_badge)
+        self.cohort_badge = StatusChip("Cohort")
+        self.cohort_badge.setToolTip("Multi-sample cohort generation")
+        self.cohort_badge.setMinimumWidth(96)
+        self.cohort_badge.setVisible(False)
+        toolbar.addWidget(self.cohort_badge)
         self.state_label = StatusChip("Ready")
         self.state_label.setMinimumWidth(130)
         toolbar.addWidget(self.state_label)
@@ -517,6 +552,7 @@ class MainWindow(QMainWindow):
         self.reference_editor = ReferenceEditor()
         self.group_editor = GroupEditor()
         self.fastq_editor = FastqEditor()
+        self.samples_editor = SamplesEditor()
         self.empty_editor = QLabel(
             "Select an item in the sidebar, or use Add to create one."
         )
@@ -527,6 +563,7 @@ class MainWindow(QMainWindow):
         self.editor_stack.addWidget(self.reference_editor)
         self.editor_stack.addWidget(self.group_editor)
         self.editor_stack.addWidget(self.fastq_editor)
+        self.editor_stack.addWidget(self.samples_editor)
         layout.addWidget(self.editor_stack, 1)
         self.molecule_combo.currentIndexChanged.connect(self._global_changed)
         self.id_padding.valueChanged.connect(self._global_changed)
@@ -540,6 +577,11 @@ class MainWindow(QMainWindow):
         self.reference_editor.catalog_requested.connect(self._catalog_reference)
         self.group_editor.changed.connect(self._on_editor_changed)
         self.fastq_editor.changed.connect(self._on_fastq_changed)
+        self.samples_editor.changed.connect(self._on_samples_changed)
+        self.samples_editor.structure_changed.connect(
+            self._on_samples_structure_changed
+        )
+        self.results.sample_selected.connect(self._select_sample)
 
     # ------------------------------------------------------------------
     # Draft and session
@@ -623,6 +665,7 @@ class MainWindow(QMainWindow):
         if not self.state.settings.molecule_info.nucleic and self.state.fastq.enabled:
             self.state.fastq.enabled = False
         self._update_fastq_badge()
+        self._update_cohort_ui()
         self.stale_banner.setText("")
         self.results.set_alignment_mode(self.state.is_alignment)
         self._sync_generated_contigs()
@@ -645,6 +688,7 @@ class MainWindow(QMainWindow):
         entries: list[tuple[str, str, str]] = []
         if self.state.is_alignment:
             entries.append(("reference", "", "Reference"))
+            entries.append(("samples", "", f"Samples · {len(self.state.samples)}"))
             entries.extend(
                 ("group", group.group_id, f"{group.group_id} · {group.count} seq")
                 for group in self.state.groups
@@ -666,7 +710,7 @@ class MainWindow(QMainWindow):
             self.sidebar.setCurrentRow(target_row)
             self._current_sidebar = (entries[target_row][0], entries[target_row][1])
             self.remove_button.setEnabled(
-                entries[target_row][0] not in ("reference", "fastq")
+                entries[target_row][0] not in ("reference", "samples", "fastq")
             )
             self._load_selected_editor()
         else:
@@ -683,7 +727,7 @@ class MainWindow(QMainWindow):
             return
         kind, key = current.data(Qt.ItemDataRole.UserRole)
         self._current_sidebar = (kind, key)
-        self.remove_button.setEnabled(kind not in ("reference", "fastq"))
+        self.remove_button.setEnabled(kind not in ("reference", "samples", "fastq"))
         self._load_selected_editor()
 
     def _load_selected_editor(self) -> None:
@@ -707,8 +751,12 @@ class MainWindow(QMainWindow):
             )
             if group is None:
                 return
+            self.group_editor.set_cohort_mode(self.state.is_cohort)
             self.group_editor.set_group(group, molecule, self._contigs)
             self.editor_stack.setCurrentWidget(self.group_editor)
+        elif kind == "samples":
+            self.samples_editor.set_state(self.state)
+            self.editor_stack.setCurrentWidget(self.samples_editor)
         elif kind == "fastq":
             self.fastq_editor.set_spec(self.state.fastq, molecule)
             self.editor_stack.setCurrentWidget(self.fastq_editor)
@@ -753,6 +801,8 @@ class MainWindow(QMainWindow):
                     "FASTQ has been disabled for the protein molecule."
                 )
             self.result = None
+            self.cohort_result = None
+            self._current_sample_id = ""
             self.last_seed_label.setText("")
             self.insight.clear("Molecule changed — generating preview…")
             self.results.clear()
@@ -773,6 +823,20 @@ class MainWindow(QMainWindow):
             self.fastq_badge.setText("FASTQ R1/R2")
         else:
             self.fastq_badge.setText("FASTQ R1")
+
+    def _update_cohort_ui(self) -> None:
+        cohort = self.state.is_cohort
+        self.cohort_badge.setVisible(cohort)
+        if cohort:
+            self.cohort_badge.setText(f"Cohort · {len(self.state.samples)}")
+        text = "Generate cohort" if cohort else "Generate"
+        self.generate_button.setText(text)
+        self.action_generate.setText(text)
+        self.generate_button.setToolTip(
+            "Generate one dataset per enabled sample."
+            if cohort
+            else "Run the full generation with the current parameters."
+        )
 
     def _reset_compositions_for_molecule(self) -> None:
         molecule = self.state.settings.molecule_info
@@ -830,6 +894,27 @@ class MainWindow(QMainWindow):
         self._update_fastq_badge()
         self._mark_changed()
 
+    def _on_samples_changed(self) -> None:
+        self._update_sidebar_labels()
+        self._update_cohort_ui()
+        self._mark_changed()
+
+    def _on_samples_structure_changed(self) -> None:
+        self._update_sidebar_labels()
+        self._update_cohort_ui()
+        self._mark_changed()
+
+    def _sync_samples_groups(self) -> None:
+        group_ids = [group.group_id for group in self.state.groups]
+        for sample in self.state.samples:
+            for key in list(sample.group_counts):
+                if key not in group_ids:
+                    sample.group_counts.pop(key)
+            for group in self.state.groups:
+                sample.group_counts.setdefault(group.group_id, group.count)
+        if self._current_sidebar and self._current_sidebar[0] == "samples":
+            self.samples_editor.set_state(self.state)
+
     def _update_sidebar_labels(self) -> None:
         for index in range(self.sidebar.count()):
             item = self.sidebar.item(index)
@@ -845,6 +930,8 @@ class MainWindow(QMainWindow):
                 )
                 if group is not None:
                     item.setText(f"{key} · {group.count} seq")
+            elif kind == "samples":
+                item.setText(f"Samples · {len(self.state.samples)}")
             elif kind == "fastq":
                 item.setText(f"FASTQ · {self.state.fastq.summary}")
 
@@ -886,12 +973,19 @@ class MainWindow(QMainWindow):
         self.action_convert_fastq.setEnabled(
             not self._running and not self._convert_running
         )
-        export_enabled = (
-            self.result is not None
-            and not self.result.sampled
-            and not self._running
-            and not self._stale
-        )
+        if self.cohort_result is not None:
+            export_enabled = (
+                not self.cohort_result.sampled
+                and not self._running
+                and not self._stale
+            )
+        else:
+            export_enabled = (
+                self.result is not None
+                and not self.result.sampled
+                and not self._running
+                and not self._stale
+            )
         self.action_export.setEnabled(export_enabled)
         self.export_button.setEnabled(export_enabled)
         self.pin_button.setEnabled(self.result is not None)
@@ -928,6 +1022,7 @@ class MainWindow(QMainWindow):
             return
         group = self.state.new_group(group_id)
         self.state.add_group(group)
+        self._sync_samples_groups()
         self._mark_changed()
         self._refresh_sidebar(("group", group_id))
 
@@ -949,6 +1044,7 @@ class MainWindow(QMainWindow):
             )
             if reply == QMessageBox.StandardButton.Yes:
                 self.state.remove_group(key)
+                self._sync_samples_groups()
                 self._mark_changed()
                 self._refresh_sidebar()
         elif kind == "fastq":
@@ -986,11 +1082,15 @@ class MainWindow(QMainWindow):
         self._mark_changed()
 
     def _pin_seed(self) -> None:
-        if self.result is None:
+        if self.cohort_result is not None:
+            seed = self.cohort_result.reference_seed
+        elif self.result is not None:
+            seed = self.result.seed
+        else:
             return
         self.random_seed.setChecked(False)
-        self.seed_edit.setText(str(self.result.seed))
-        self.state.settings.seed = self.result.seed
+        self.seed_edit.setText(str(seed))
+        self.state.settings.seed = seed
         self._mark_changed()
 
     # ------------------------------------------------------------------
@@ -1025,9 +1125,24 @@ class MainWindow(QMainWindow):
     def _auto_preview(self) -> None:
         if not self.state.settings.auto_preview or self._running:
             return
-        if self._domain_issues():
+        sample_ids = self._preview_sample_ids()
+        preview_sample = sample_ids[0] if sample_ids else None
+        if self._domain_issues(preview_sample_id=preview_sample):
             return
-        self._start_run(sampled=True)
+        self._start_run(
+            sampled=True,
+            cohort=self.state.is_cohort,
+            sample_ids=sample_ids,
+        )
+
+    def _preview_sample_ids(self) -> list[str] | None:
+        if not self.state.is_cohort:
+            return None
+        sample_id = self.samples_editor.current_sample_id()
+        if not sample_id:
+            enabled = [sample for sample in self.state.samples if sample.enabled]
+            sample_id = enabled[0].sample_id if enabled else ""
+        return [sample_id] if sample_id else None
 
     def _generate(self) -> None:
         if self._running:
@@ -1036,28 +1151,51 @@ class MainWindow(QMainWindow):
         if issues:
             self._show_issues(issues, "Cannot generate")
             return
-        self._start_run(sampled=False)
+        self._start_run(sampled=False, cohort=self.state.is_cohort)
 
-    def _domain_issues(self):
-        issues = validate_experiment(self.state)
+    def _domain_issues(self, *, preview_sample_id: str | None = None):
+        state = self.state
+        if preview_sample_id and self.state.is_cohort:
+            state = copy.deepcopy(self.state)
+            selected = [
+                sample
+                for sample in state.samples
+                if sample.sample_id == preview_sample_id
+            ]
+            state.samples = selected or state.samples[:1]
+        issues = validate_experiment(state)
         if has_errors(issues):
             self.state_label.setText("Fix configuration issues")
             return issues
         return []
 
-    def _start_run(self, sampled: bool) -> None:
+    def _start_run(
+        self,
+        sampled: bool,
+        *,
+        cohort: bool = False,
+        sample_ids: list[str] | None = None,
+    ) -> None:
         if self._running:
             return
         self._preview_timer.stop()
         self._running = True
         self._stale = False
         self._current_run_sampled = sampled
+        self._current_run_cohort = cohort
         self._run_revision = self._revision
         self.stale_banner.setText("")
-        self.state_label.setText("Generating preview…" if sampled else "Generating…")
-        self.progress_overlay.start(
-            "Generating preview" if sampled else "Generating full run"
-        )
+        if cohort:
+            title = "Generating cohort preview" if sampled else "Generating cohort"
+            self.state_label.setText(
+                "Generating cohort preview…" if sampled else "Generating cohort…"
+            )
+        else:
+            title = "Generating preview" if sampled else "Generating full run"
+            self.state_label.setText(
+                "Generating preview…" if sampled else "Generating…"
+            )
+        self.progress_overlay.start(title)
         self._update_actions()
         state = copy.deepcopy(self.state)
         self._cancel_event = threading.Event()
@@ -1065,7 +1203,13 @@ class MainWindow(QMainWindow):
         preview_seed = self._preview_seed if sampled and seed is None else None
         self._thread = QThread(self)
         self._worker = RunWorker(
-            self.service, state, sampled, preview_seed, self._cancel_event
+            self.service,
+            state,
+            sampled,
+            preview_seed,
+            self._cancel_event,
+            cohort=cohort,
+            sample_ids=sample_ids,
         )
         self._worker.moveToThread(self._thread)
         self._thread.started.connect(self._worker.run)
@@ -1100,6 +1244,10 @@ class MainWindow(QMainWindow):
                 "Parameters changed while running — discarding the outdated result."
             )
             return
+        if isinstance(result, CohortRunResult):
+            self._on_cohort_finished(result)
+            return
+        self.cohort_result = None
         self.result = result
         self._stale = False
         self.last_seed_label.setText(f"Last seed: {result.seed}")
@@ -1120,6 +1268,54 @@ class MainWindow(QMainWindow):
         if not result.sampled and not self._stale:
             self.action_export.setEnabled(True)
 
+    def _on_cohort_finished(self, result: CohortRunResult) -> None:
+        self.cohort_result = result
+        self._stale = False
+        preferred = self._current_sample_id or self.samples_editor.current_sample_id()
+        sample = result.sample(preferred) or (
+            result.samples[0] if result.samples else None
+        )
+        if sample is None:
+            self.state_label.setText("Cohort produced no samples")
+            self.progress_overlay.finish()
+            return
+        self._current_sample_id = sample.sample_id
+        self.result = sample
+        self.last_seed_label.setText(f"Reference seed: {result.reference_seed}")
+        if result.sampled:
+            self.state_label.setText("Preview")
+        else:
+            self.state_label.setText(f"Cohort · {len(result.samples)} samples")
+        self.insight.set_result(sample)
+        self.insight.set_stale(self._stale)
+        self.results.set_cohort(result)
+        self.results.select_sample(sample)
+        self.results.cohort.select_sample(sample.sample_id)
+        self.stale_banner.setText("")
+        self.progress_overlay.finish()
+        self.statusBar().showMessage(
+            f"{'Preview' if result.sampled else 'Cohort'} complete · "
+            f"{len(result.samples)} sample(s) · reference seed {result.reference_seed}"
+        )
+        if not result.sampled and not self._stale:
+            self.action_export.setEnabled(True)
+
+    def _select_sample(self, sample_id: str) -> None:
+        if self.cohort_result is None:
+            return
+        result = self.cohort_result.sample(sample_id)
+        if result is None:
+            return
+        self._current_sample_id = sample_id
+        self.result = result
+        self.insight.set_result(result)
+        self.insight.set_stale(self._stale)
+        self.results.select_sample(result)
+        self.results.setCurrentWidget(self.results.overview)
+        self.statusBar().showMessage(
+            f"Sample {sample_id} · seed {result.seed}"
+        )
+
     def _on_run_failed(self, message: str) -> None:
         self.state_label.setText("Generation failed")
         self.progress_overlay.finish()
@@ -1135,6 +1331,7 @@ class MainWindow(QMainWindow):
         self._worker = None
         self._cancel_event = None
         self._current_run_sampled = False
+        self._current_run_cohort = False
         self._update_actions()
         self.progress_overlay.finish()
         if self._pending_close:
@@ -1164,26 +1361,58 @@ class MainWindow(QMainWindow):
         self.state_label.setText("Validated")
 
     def _export(self) -> None:
-        if self.result is None or self.result.sampled:
-            self._warn("Run a full generation before exporting")
-            return
-        dialog = ExportDialog(
-            self.result, self.state, self.session.last_directory, self
-        )
-        if dialog.exec() != dialog.DialogCode.Accepted:
-            return
-        self.session.last_directory = dialog.destination.text()
-        self.session.save()
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        try:
-            written = ExportService().export(
-                self.result, self.state, dialog.options()
+        if self.cohort_result is not None:
+            if self.cohort_result.sampled:
+                self._warn("Run a full cohort generation before exporting")
+                return
+            dialog = CohortExportDialog(
+                self.cohort_result,
+                self.state,
+                self.session.last_directory,
+                self,
             )
-        except SeqModellerError as exc:
-            self._show_error(str(exc))
-            return
-        finally:
-            QApplication.restoreOverrideCursor()
+            if dialog.exec() != dialog.DialogCode.Accepted:
+                return
+            options = dialog.options()
+            self.session.last_directory = str(options.destination)
+            self.session.save()
+            base_folder = options.destination / safe_prefix(options.prefix)
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            try:
+                written = ExportService().export_cohort(
+                    self.cohort_result,
+                    self.state,
+                    options,
+                    engine_version=self.service.cli.version(),
+                )
+            except SeqModellerError as exc:
+                self._show_error(str(exc))
+                return
+            finally:
+                QApplication.restoreOverrideCursor()
+        else:
+            if self.result is None or self.result.sampled:
+                self._warn("Run a full generation before exporting")
+                return
+            dialog = ExportDialog(
+                self.result, self.state, self.session.last_directory, self
+            )
+            if dialog.exec() != dialog.DialogCode.Accepted:
+                return
+            self.session.last_directory = dialog.destination.text()
+            self.session.save()
+            base_folder = Path(dialog.destination.text()).expanduser()
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            try:
+                written = ExportService().export(
+                    self.result, self.state, dialog.options()
+                )
+            except SeqModellerError as exc:
+                self._show_error(str(exc))
+                return
+            finally:
+                QApplication.restoreOverrideCursor()
+
         self.statusBar().showMessage(f"Exported {len(written)} file(s)")
         message = QMessageBox(self)
         message.setIcon(QMessageBox.Icon.Information)
@@ -1197,7 +1426,7 @@ class MainWindow(QMainWindow):
             message.exec()
             if message.clickedButton() is open_button:
                 QDesktopServices.openUrl(
-                    QUrl.fromLocalFile(str(written[0].parent))
+                    QUrl.fromLocalFile(str(base_folder))
                 )
         else:
             message.exec()
@@ -1320,6 +1549,8 @@ class MainWindow(QMainWindow):
         self.state = new_state
         self._reset_compositions_for_molecule()
         self.result = None
+        self.cohort_result = None
+        self._current_sample_id = ""
         self._stale = True
         self._revision += 1
         self._preview_seed = random.randrange(1, 2_000_000_000)
@@ -1368,13 +1599,17 @@ class MainWindow(QMainWindow):
     def _load_config(self, path: Path, entry: RecentFile | None) -> None:
         try:
             raw = read_json(path)
-            state, _issues = config_to_state(raw)
+            is_document = (
+                isinstance(raw, dict) and "config" in raw and "mode" in raw
+            )
+            if is_document:
+                state, _issues = state_from_document(raw)
+            else:
+                state, _issues = config_to_state(raw)
         except (ConfigFormatError, OutputError, SeqModellerError) as exc:
             self._show_error(str(exc))
             return
-        if entry is not None:
-            state.name = state.name or Path(path).stem
-        else:
+        if not is_document or not state.name or state.name == "Untitled experiment":
             state.name = Path(path).stem
         if (
             state.is_alignment
@@ -1392,6 +1627,8 @@ class MainWindow(QMainWindow):
         self.session.add_recent(path)
         self._update_recent_menu()
         self.result = None
+        self.cohort_result = None
+        self._current_sample_id = ""
         self.last_seed_label.setText("")
         self.insight.clear("Generate a preview to explore results.")
         self.stale_banner.setText("")
@@ -1419,7 +1656,7 @@ class MainWindow(QMainWindow):
         if path.suffix.lower() != ".json":
             path = path.with_suffix(".json")
         try:
-            atomic_write_json(path, config_for_state(self.state))
+            atomic_write_json(path, state_to_saved_config(self.state))
         except OutputError as exc:
             self._show_error(str(exc))
             return False

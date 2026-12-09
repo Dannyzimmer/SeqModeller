@@ -31,6 +31,7 @@ from PyQt6.QtWidgets import (
 from ..domain.fastq import quality_max
 from ..domain.results import (
     AlignmentSequenceStats,
+    CohortRunResult,
     FastqReadInfo,
     FastqStats,
     RunResult,
@@ -1112,7 +1113,116 @@ class ReadsView(QWidget):
         QGuiApplication.clipboard().setText(self.detail.toPlainText())
 
 
+class CohortView(QWidget):
+    """Summary table for a multi-sample cohort run."""
+
+    sample_selected = pyqtSignal(str)
+
+    HEADERS = [
+        "Sample",
+        "Label",
+        "Condition",
+        "Timepoint",
+        "Replica",
+        "Seed",
+        "Groups",
+        "Sequences",
+        "Reads",
+        "Mean Q",
+    ]
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        layout = QVBoxLayout(self)
+        self.summary = QLabel("No cohort generated.")
+        self.summary.setObjectName("Muted")
+        self.summary.setWordWrap(True)
+        layout.addWidget(self.summary)
+        self.table = QTableWidget(0, len(self.HEADERS))
+        self.table.setHorizontalHeaderLabels(self.HEADERS)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setAlternatingRowColors(True)
+        self.table.verticalHeader().setVisible(False)
+        self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.cellDoubleClicked.connect(lambda *_args: self._view_selected())
+        layout.addWidget(self.table, 1)
+        buttons = QHBoxLayout()
+        self.view_button = QPushButton("View selected sample")
+        self.view_button.clicked.connect(self._view_selected)
+        buttons.addWidget(self.view_button)
+        buttons.addStretch(1)
+        layout.addLayout(buttons)
+        self._cohort: CohortRunResult | None = None
+
+    def clear(self) -> None:
+        self._cohort = None
+        self.summary.setText("No cohort generated.")
+        self.table.setRowCount(0)
+
+    def set_cohort(self, cohort: CohortRunResult) -> None:
+        self._cohort = cohort
+        self.summary.setText(
+            f"{len(cohort.samples)} sample(s) · reference seed "
+            f"{cohort.reference_seed} · {cohort.total_sequences:,} sequences · "
+            f"{cohort.total_reads:,} reads"
+        )
+        self.table.setRowCount(len(cohort.samples))
+        for row, result in enumerate(cohort.samples):
+            groups = ", ".join(
+                f"{group_id}={count}"
+                for group_id, count in result.sample_group_counts.items()
+                if count > 0
+            )
+            mean_quality = (
+                f"{result.fastq_stats.mean_quality:.1f}"
+                if result.fastq_stats is not None
+                else "—"
+            )
+            values = [
+                result.sample_id,
+                result.sample_name or "—",
+                result.sample_metadata.get("condition", "") or "—",
+                result.sample_metadata.get("timepoint", "") or "—",
+                result.sample_metadata.get("replica", "") or "—",
+                str(result.seed),
+                groups or "—",
+                str(result.summary.total_sequences),
+                str(result.fastq_stats.read_count if result.fastq_stats else "—"),
+                mean_quality,
+            ]
+            for column, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                if column >= 7:
+                    item.setTextAlignment(
+                        Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+                    )
+                self.table.setItem(row, column, item)
+        if cohort.samples:
+            self.table.selectRow(0)
+
+    def select_sample(self, sample_id: str) -> None:
+        if self._cohort is None:
+            return
+        for row, result in enumerate(self._cohort.samples):
+            if result.sample_id == sample_id:
+                self.table.blockSignals(True)
+                self.table.selectRow(row)
+                self.table.blockSignals(False)
+                return
+
+    def _view_selected(self) -> None:
+        if self._cohort is None:
+            return
+        row = self.table.currentRow()
+        if 0 <= row < len(self._cohort.samples):
+            self.sample_selected.emit(self._cohort.samples[row].sample_id)
+
+
 class ResultsPanel(QTabWidget):
+    sample_selected = pyqtSignal(str)
+
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.overview = OverviewView()
@@ -1120,21 +1230,27 @@ class ResultsPanel(QTabWidget):
         self.sequences = SequencesView()
         self.reads = ReadsView()
         self.alignments = AlignmentView()
+        self.cohort = CohortView()
         self.addTab(self.overview, "Overview")
         self.addTab(self.charts, "Analysis")
         self.addTab(self.sequences, "Sequences")
         self.addTab(self.reads, "Reads")
         self.addTab(self.alignments, "Alignments")
+        self.addTab(self.cohort, "Cohort")
         self.setTabToolTip(1, "Distributions, comparisons and per-sequence diagnostics")
         self.setTabToolTip(2, "Generated sequences")
         self.setTabToolTip(3, "FASTQ read inspector and read quality charts")
         self.setTabToolTip(4, "Gapped alignment viewer")
+        self.setTabToolTip(5, "Cohort samples and per-sample profiles")
         self.tabBar().setUsesScrollButtons(False)
         self.tabBar().setElideMode(Qt.TextElideMode.ElideNone)
         self.reads_index = self.indexOf(self.reads)
         self.alignment_index = self.indexOf(self.alignments)
+        self.cohort_index = self.indexOf(self.cohort)
         self.setTabVisible(self.reads_index, False)
         self.setTabVisible(self.alignment_index, False)
+        self.setTabVisible(self.cohort_index, False)
+        self.cohort.sample_selected.connect(self.sample_selected.emit)
         self._result: RunResult | None = None
 
     def set_alignment_mode(self, enabled: bool) -> None:
@@ -1143,6 +1259,22 @@ class ResultsPanel(QTabWidget):
             self.setCurrentWidget(self.overview)
 
     def set_result(self, result: RunResult) -> None:
+        self._result = result
+        self.setTabVisible(self.cohort_index, False)
+        self.cohort.clear()
+        self._set_sample_views(result)
+
+    def set_cohort(self, cohort: CohortRunResult) -> None:
+        self.setTabVisible(self.cohort_index, True)
+        self.cohort.set_cohort(cohort)
+        if cohort.samples:
+            self._set_sample_views(cohort.samples[0])
+        self.setCurrentWidget(self.cohort)
+
+    def select_sample(self, result: RunResult) -> None:
+        self._set_sample_views(result)
+
+    def _set_sample_views(self, result: RunResult) -> None:
         self._result = result
         self.set_alignment_mode(result.is_alignment)
         if result.fastq_stats is None and self.currentWidget() is self.reads:
@@ -1156,11 +1288,13 @@ class ResultsPanel(QTabWidget):
 
     def clear(self) -> None:
         self._result = None
-        if self.currentWidget() is self.reads:
+        if self.currentWidget() in (self.reads, self.cohort):
             self.setCurrentWidget(self.overview)
         self.setTabVisible(self.reads_index, False)
+        self.setTabVisible(self.cohort_index, False)
         self.overview.clear()
         self.charts.clear()
         self.sequences.clear()
         self.reads.clear()
         self.alignments.clear()
+        self.cohort.clear()

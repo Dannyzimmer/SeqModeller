@@ -14,6 +14,8 @@ synthetic DNA, RNA and protein sequences. It is a PyQt6 frontend for the
   inserts and mutations.
 - Generate synthetic alignments against a generated or existing
   genome/proteome, with groups, loci, identity, gaps and variable positions.
+- Define **cohort samples** that share one reference and vary their per-group
+  counts, then generate one dataset per sample in a single action.
 - Inspect results immediately: the app generates into an internal cache, not
   into a user-selected output folder.
 - Explore compact, always-visible charts and a detailed **Analysis** view with distributions, target/observed comparisons and per-sequence diagnostics.
@@ -96,7 +98,8 @@ seqmodeller
 ## Workflow
 
 1. Choose **Random sequences** or **Synthetic alignments** in the **Experiment type** selector.
-2. Edit parameters in the left editor.
+2. Edit parameters in the left editor. For synthetic alignments, use the
+   **Samples** editor to define a cohort and its per-group counts.
 3. The app runs a **sampled live preview** automatically. The preview is marked
    with a `Preview` badge and is not exportable.
 4. Press **Generate** (`Ctrl/Cmd+Enter`) for a full run.
@@ -256,6 +259,47 @@ the selected read, plus quality, read-length and insert-size charts. Existing
 FASTA files can be converted independently with
 **File → Convert FASTA to FASTQ…**.
 
+## Cohort samples
+
+Synthetic alignment experiments can define a **cohort**: several samples that
+share the same reference genome, group structure and FASTQ settings, but have
+their own count per alignment group. This is useful for generating expression
+profiles, replicate datasets or any design where one reference is reused.
+
+Select **Samples** in the sidebar:
+
+- Each row is one sample; each alignment group is a count column.
+- A count of `0` omits that group from the generated sample while keeping it in
+  the sample sheet and manifest.
+- **Sample**, **Condition**, **Timepoint** and **Replica** are optional metadata
+  columns; additional key/value metadata can be attached to each sample.
+- **Add**, **Duplicate**, **Remove**, **Import CSV** and **Export CSV** manage the
+  cohort.
+- **Sample seeds** can be **Shared** (same base seed for every sample; only
+  counts differ) or **Independent** (a stable seed derived per sample). A seed
+  entered in a sample row always overrides this setting.
+
+The reference is generated once with the base seed and reused for every sample;
+sample seeds control the queries and FASTQ noise. With samples defined, the
+**Generate cohort** action produces one dataset per enabled sample, and the
+**Cohort** results tab lists every sample. Selecting a sample loads its FASTA,
+FASTQ, report and alignments in the other tabs.
+
+Cohort exports use one folder per sample plus:
+
+```text
+<prefix>/
+  cohort_config.json
+  samples.csv
+  manifest.json
+  reference.fasta
+  samples/<sample_id>/...
+```
+
+The manifest records the app and engine versions, reference seed, effective
+sample seeds, complete counts (including zeros), metadata, file paths and
+optional SHA-256 checksums.
+
 ## Alignments tab
 
 For alignment experiments, the app writes one gapped FASTA per group and shows
@@ -312,9 +356,15 @@ The export sheet writes only what you select:
 - FASTQ exports use `<prefix>_R1.fastq[.gz]` and, for paired-end runs,
   `<prefix>_R2.fastq[.gz]`. An optional `<prefix>_fastq_stats.csv` lists the
   sampled reads and their quality summary.
+- Cohort: one folder per sample with the selected artifacts, a shared
+  `reference.fasta`, `samples.csv`, `cohort_config.json` and `manifest.json`.
+  Each sample folder keeps the exact configuration used for that sample and its
+  own FASTQ.
 
-The configuration always includes the resolved seed. Files are written with
-atomic writes where applicable.
+The configuration always includes the resolved seed. Cohort configurations pin
+the resolved reference seed so reopening and regenerating reproduces the same
+reference and sample seeds. Files are written with atomic writes where
+applicable.
 
 ## Keyboard shortcuts
 
@@ -336,7 +386,7 @@ main.py                       # entry point
 seqmodeller/
   app.py                      # QApplication and internal CLI launcher
   domain/
-    models.py                 # AppState, batches, references, groups
+    models.py                 # AppState, batches, references, groups, samples
     fastq.py                  # optional FASTQ sequencing settings
     molecules.py              # DNA/RNA/protein alphabets
     serialization.py          # random/alignment schemas and drafts
@@ -345,6 +395,7 @@ seqmodeller/
   services/
     fastamodeller_cli.py      # subprocess adapter for fastamodeller 1.4+
     run_service.py            # run orchestration
+    cohort.py                 # sample sheets and reproducibility manifests
     workspace.py              # temporary runs and reference cache
     report_parser.py          # random and alignment report parsers
     fastq_analytics.py        # streaming FASTQ indexing and read statistics
@@ -353,10 +404,10 @@ seqmodeller/
     session.py                # recent configs and last directory
   ui/
     main_window.py            # new experiment-oriented shell
-    editors.py                # batch, reference and group editors
-    results.py                # overview, charts, sequences, alignment viewer
+    editors.py                # batch, reference, group, sample and FASTQ editors
+    results.py                # overview, charts, sequences, alignment and cohort views
     charts.py                 # insight strip and QPainter charts
-    dialogs.py                # about, insert, export sheet
+    dialogs.py                # about, insert, export and conversion sheets
 ```
 
 The UI depends on the `RunService`, which uses the CLI as the only generation

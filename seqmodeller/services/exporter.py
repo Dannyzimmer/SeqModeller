@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import csv
+import json
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
 from ..domain.models import MODE_ALIGNMENT, AppState
-from ..domain.results import RunResult
-from ..domain.serialization import state_to_alignment_config, state_to_config
+from ..domain.results import CohortRunResult, RunResult
+from ..domain.serialization import (
+    state_to_alignment_config,
+    state_to_config,
+)
 from ..errors import OutputError
+from .cohort import build_manifest, cohort_document, write_samples_csv
 from .files import atomic_write_json
 
 
@@ -25,6 +30,23 @@ class ExportOptions:
     write_reference: bool = True
     write_stats: bool = False
     write_fastq: bool = True
+    reference_name: str | None = None
+
+
+@dataclass
+class CohortExportOptions:
+    destination: Path
+    prefix: str = "cohort"
+    write_sequences: bool = True
+    write_report: bool = True
+    write_config: bool = True
+    write_aligned: bool = True
+    write_reference: bool = True
+    write_stats: bool = False
+    write_fastq: bool = True
+    write_samples_csv: bool = True
+    write_manifest: bool = True
+    write_checksums: bool = False
 
 
 def _safe_prefix(value: str) -> str:
@@ -32,6 +54,11 @@ def _safe_prefix(value: str) -> str:
         char if char.isalnum() or char in "-_." else "_" for char in value.strip()
     )
     return text or "experiment"
+
+
+def safe_prefix(value: str) -> str:
+    """Public wrapper used by the UI to predict the exported folder name."""
+    return _safe_prefix(value)
 
 
 class ExportService:
@@ -95,21 +122,14 @@ class ExportService:
                 written.append(target_r2)
 
         if options.write_config:
-            if state.mode == MODE_ALIGNMENT:
-                config = state_to_alignment_config(state)
-                if (
-                    reference_target is not None
-                    and state.reference.source == "fasta"
-                ):
-                    config["genome"] = {
-                        "source": "fasta",
-                        "path": reference_target.name,
-                    }
-            else:
-                config = state_to_config(state)
-            config["seed"] = result.seed
             target = destination / f"{prefix}_config.json"
-            atomic_write_json(target, config)
+            _write_result_config(
+                result,
+                state,
+                target,
+                reference_name=options.reference_name
+                or (reference_target.name if reference_target else None),
+            )
             written.append(target)
 
         if options.write_stats:
@@ -122,6 +142,123 @@ class ExportService:
                 written.append(fastq_target)
 
         return written
+
+    def export_cohort(
+        self,
+        cohort: CohortRunResult,
+        state: AppState,
+        options: CohortExportOptions,
+        *,
+        engine_version: str = "",
+    ) -> list[Path]:
+        return _export_cohort(
+            self, cohort, state, options, engine_version=engine_version
+        )
+
+
+def _write_result_config(
+    result: RunResult,
+    state: AppState,
+    target: Path,
+    *,
+    reference_name: str | None = None,
+) -> None:
+    config: dict | None = None
+    if result.config_path is not None and result.config_path.exists():
+        try:
+            loaded = json.loads(result.config_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            loaded = None
+        if isinstance(loaded, dict):
+            config = loaded
+    if config is None:
+        if state.mode == MODE_ALIGNMENT:
+            config = state_to_alignment_config(state)
+        else:
+            config = state_to_config(state)
+    if (
+        state.mode == MODE_ALIGNMENT
+        and reference_name
+        and state.reference.source == "fasta"
+    ):
+        config["genome"] = {"source": "fasta", "path": reference_name}
+    config["seed"] = result.seed
+    atomic_write_json(target, config)
+
+
+def _export_cohort(
+    service: ExportService,
+    cohort: CohortRunResult,
+    state: AppState,
+    options: CohortExportOptions,
+    *,
+    engine_version: str = "",
+) -> list[Path]:
+    if cohort.sampled:
+        raise OutputError("Run a full generation before exporting")
+    destination = Path(options.destination).expanduser() / _safe_prefix(
+        options.prefix
+    )
+    try:
+        destination.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise OutputError(f"Could not create export folder: {exc}") from exc
+    written: list[Path] = []
+
+    reference_target: Path | None = None
+    if options.write_reference and cohort.reference_path is not None:
+        reference_target = destination / "reference.fasta"
+        _copy(cohort.reference_path, reference_target)
+        written.append(reference_target)
+
+    for result in cohort.samples:
+        sample_id = _safe_prefix(result.sample_id)
+        sample_options = ExportOptions(
+            destination=destination / "samples" / sample_id,
+            prefix=sample_id,
+            write_sequences=options.write_sequences,
+            write_report=options.write_report,
+            write_config=options.write_config,
+            write_aligned=options.write_aligned,
+            write_reference=False,
+            write_stats=options.write_stats,
+            write_fastq=options.write_fastq,
+            reference_name="../../reference.fasta" if reference_target else None,
+        )
+        written.extend(service.export(result, state, sample_options))
+
+    samples = [
+        sample
+        for sample in (
+            state.sample_by_id(result.sample_id) for result in cohort.samples
+        )
+        if sample is not None
+    ]
+    if options.write_samples_csv:
+        target = destination / "samples.csv"
+        write_samples_csv(state, target, samples=samples)
+        written.append(target)
+
+    if options.write_config:
+        target = destination / "cohort_config.json"
+        atomic_write_json(target, cohort_document(state, cohort.reference_seed))
+        written.append(target)
+
+    if options.write_manifest:
+        target = destination / "manifest.json"
+        manifest = build_manifest(
+            cohort,
+            state,
+            base_dir=destination,
+            engine_version=engine_version,
+            include_checksums=options.write_checksums,
+        )
+        if reference_target is not None:
+            manifest["reference_path"] = reference_target.name
+        atomic_write_json(target, manifest)
+        written.append(target)
+
+    return written
 
 
 def _copy(source: Path, target: Path) -> None:

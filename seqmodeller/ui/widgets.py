@@ -235,7 +235,10 @@ class GenerationProgressOverlay(QFrame):
             "generating_sequences": "Generating sequences…",
         }
         if phase:
-            self.phase.setText(labels.get(phase, phase.replace("_", " ").title()))
+            if " · " in phase:
+                self.phase.setText(phase.replace("_", " "))
+            else:
+                self.phase.setText(labels.get(phase, phase.replace("_", " ").title()))
 
     def set_progress(self, done: int, total: int, phase: str = "") -> None:
         self.set_phase(phase)

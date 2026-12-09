@@ -1,11 +1,24 @@
 from __future__ import annotations
 
+import json
 import sys
+import threading
 
 from seqmodeller.domain.fastq import FastqSpec
-from seqmodeller.domain.models import MODE_ALIGNMENT, AppState
+from seqmodeller.domain.models import (
+    MODE_ALIGNMENT,
+    SAMPLE_SEED_INDEPENDENT,
+    AppState,
+    SampleSpec,
+)
+from seqmodeller.errors import GenerationCancelled
 from seqmodeller.services.analytics import load_aligned_fasta
-from seqmodeller.services.exporter import ExportOptions, ExportService
+from seqmodeller.services.cohort import read_samples_csv, write_samples_csv
+from seqmodeller.services.exporter import (
+    CohortExportOptions,
+    ExportOptions,
+    ExportService,
+)
 from seqmodeller.services.fastamodeller_cli import FastamodellerCli
 from seqmodeller.services.fastq_analytics import analyze_fastq
 from seqmodeller.services.report_parser import parse_report
@@ -259,3 +272,128 @@ def test_generated_reference_locus_uses_padded_contig(tmp_path):
     assert result.is_alignment
     assert result.alignment_report is not None
     assert result.alignment_report.groups[0].locus.startswith("chr10001:")
+
+
+def make_cohort_state() -> AppState:
+    state = make_alignment_state()
+    state.settings.seed = 11
+    state.name = "Cohort"
+    state.samples = [
+        SampleSpec(
+            "patient_01",
+            {"G1": 4},
+            metadata={"sample": "Patient A", "condition": "tumor"},
+        ),
+        SampleSpec(
+            "patient_02",
+            {"G1": 2},
+            metadata={"sample": "Patient B", "condition": "normal"},
+        ),
+    ]
+    return state
+
+
+def test_cohort_reuses_reference_and_varies_counts(tmp_path):
+    service = RunService(fastq_cli(), WorkspaceManager(tmp_path / "cache"))
+    state = make_cohort_state()
+    cohort = service.run_cohort(state)
+    assert len(cohort.samples) == 2
+    assert cohort.reference_path is not None and cohort.reference_path.exists()
+    assert cohort.samples[0].genome_path == cohort.samples[1].genome_path
+    assert cohort.samples[0].sample_id == "patient_01"
+    assert cohort.samples[0].summary.total_sequences == 4
+    assert cohort.samples[1].summary.total_sequences == 2
+    assert cohort.reference_seed == 11
+    assert cohort.config_path is not None and cohort.config_path.exists()
+    assert cohort.manifest_path is not None and cohort.manifest_path.exists()
+    manifest = json.loads(cohort.manifest_path.read_text(encoding="utf-8"))
+    assert manifest["reference_seed"] == 11
+    assert manifest["samples"][0]["sample_id"] == "patient_01"
+    assert (cohort.workspace / "samples.csv").exists()
+
+
+def test_cohort_independent_seeds_and_fastq(tmp_path):
+    service = RunService(fastq_cli(), WorkspaceManager(tmp_path / "cache"))
+    state = make_cohort_state()
+    state.sample_seed_mode = SAMPLE_SEED_INDEPENDENT
+    state.fastq = FastqSpec(enabled=True, read_length=20)
+    cohort = service.run_cohort(state)
+    assert cohort.samples[0].seed != cohort.samples[1].seed
+    for result in cohort.samples:
+        assert result.fastq_r1_path is not None
+        assert result.fastq_r1_path.exists()
+        assert result.fastq_stats is not None
+        assert result.fastq_stats.read_count > 0
+
+
+def test_cohort_export_writes_manifest_and_sample_configs(tmp_path):
+    service = RunService(fastq_cli(), WorkspaceManager(tmp_path / "cache"))
+    state = make_cohort_state()
+    cohort = service.run_cohort(state)
+    destination = tmp_path / "export"
+    written = ExportService().export_cohort(
+        cohort,
+        state,
+        CohortExportOptions(
+            destination=destination,
+            prefix="cohort",
+            write_stats=True,
+            write_checksums=True,
+        ),
+        engine_version="1.4.0",
+    )
+    root = destination / "cohort"
+    assert (root / "reference.fasta").exists()
+    assert (root / "samples.csv").exists()
+    assert (root / "manifest.json").exists()
+    assert (root / "cohort_config.json").exists()
+    assert (root / "samples" / "patient_01" / "patient_01.fasta").exists()
+    assert (root / "samples" / "patient_02" / "patient_02_report.txt").exists()
+    config = json.loads(
+        (root / "samples" / "patient_01" / "patient_01_config.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert config["groups"][0]["count"] == 4
+    assert config["seed"] == cohort.samples[0].seed
+    manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["samples"][0]["counts"]["G1"] == 4
+    assert manifest["samples"][1]["counts"]["G1"] == 2
+    assert manifest["samples"][0]["checksums"]
+    assert written
+
+
+def test_sample_sheet_roundtrip(tmp_path):
+    state = make_cohort_state()
+    path = tmp_path / "samples.csv"
+    write_samples_csv(state, path)
+    samples, errors = read_samples_csv(path, ["G1"])
+    assert not errors
+    assert [sample.sample_id for sample in samples] == ["patient_01", "patient_02"]
+    assert samples[0].group_counts["G1"] == 4
+    assert samples[0].metadata["condition"] == "tumor"
+
+
+def test_cohort_cancelled_before_start(tmp_path):
+    service = RunService(fastq_cli(), WorkspaceManager(tmp_path / "cache"))
+    state = make_cohort_state()
+    cancel = threading.Event()
+    cancel.set()
+    try:
+        service.run_cohort(state, cancel_event=cancel)
+    except GenerationCancelled:
+        pass
+    else:
+        raise AssertionError("run_cohort should honour a pre-set cancel event")
+
+
+def test_cohort_document_pins_resolved_reference_seed(tmp_path):
+    service = RunService(fastq_cli(), WorkspaceManager(tmp_path / "cache"))
+    state = make_cohort_state()
+    state.settings.seed = None
+    cohort = service.run_cohort(state)
+    assert cohort.reference_seed >= 0
+    document = json.loads(cohort.config_path.read_text(encoding="utf-8"))
+    assert document["config"]["seed"] == cohort.reference_seed
+    manifest = json.loads(cohort.manifest_path.read_text(encoding="utf-8"))
+    assert manifest["config"]["seed"] == cohort.reference_seed

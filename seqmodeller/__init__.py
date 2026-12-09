@@ -13,6 +13,7 @@ from .domain.models import (
     InsertSpec,
     ReferenceSpec,
     RepeatSpec,
+    SampleSpec,
     SequenceBatch,
 )
 
@@ -39,6 +40,7 @@ __all__ = [
     "InsertSpec",
     "ReferenceSpec",
     "RepeatSpec",
+    "SampleSpec",
     "SequenceBatch",
     "__version__",
 ]

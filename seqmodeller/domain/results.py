@@ -176,6 +176,10 @@ class RunResult:
     fastq_r2_path: Path | None = None
     fastq: FastqSpec | None = None
     fastq_stats: FastqStats | None = None
+    sample_id: str = ""
+    sample_name: str = ""
+    sample_metadata: dict[str, str] = field(default_factory=dict)
+    sample_group_counts: dict[str, int] = field(default_factory=dict)
 
     @property
     def has_fastq(self) -> bool:
@@ -188,3 +192,39 @@ class RunResult:
     @property
     def sequences_file(self) -> Path | None:
         return self.queries_path or self.fasta_path
+
+
+@dataclass
+class CohortRunResult:
+    """Result of generating every enabled sample of an alignment cohort."""
+
+    reference_seed: int
+    reference_path: Path | None
+    workspace: Path
+    samples: list[RunResult] = field(default_factory=list)
+    config_path: Path | None = None
+    manifest_path: Path | None = None
+    sampled: bool = False
+    sample_seed_mode: str = "shared"
+
+    @property
+    def is_cohort(self) -> bool:
+        return True
+
+    @property
+    def total_sequences(self) -> int:
+        return sum(result.summary.total_sequences for result in self.samples)
+
+    @property
+    def total_reads(self) -> int:
+        return sum(
+            result.fastq_stats.read_count
+            for result in self.samples
+            if result.fastq_stats is not None
+        )
+
+    def sample(self, sample_id: str) -> RunResult | None:
+        for result in self.samples:
+            if result.sample_id == sample_id:
+                return result
+        return None

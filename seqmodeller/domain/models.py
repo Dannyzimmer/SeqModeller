@@ -7,6 +7,7 @@ layer free of business rules.
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass, field
 
 from .fastq import FastqSpec
@@ -14,6 +15,17 @@ from .molecules import DEFAULT_MOLECULE, Molecule, get_molecule
 
 MODE_RANDOM = "random"
 MODE_ALIGNMENT = "alignment"
+
+SAMPLE_SEED_SHARED = "shared"
+SAMPLE_SEED_INDEPENDENT = "independent"
+SAMPLE_METADATA_KEYS = ("sample", "condition", "timepoint", "replica")
+
+
+def derive_sample_seed(base_seed: int, sample_id: str) -> int:
+    """Derive a stable, non-negative sample seed from a base seed."""
+    digest = hashlib.sha256(f"{base_seed}:{sample_id}".encode()).digest()
+    return int.from_bytes(digest[:8], "big") % 2_147_483_647
+
 
 
 @dataclass
@@ -131,6 +143,33 @@ class ReferenceSpec:
 
 
 @dataclass
+class SampleSpec:
+    """One synthetic sample (cohort member) with per-group counts."""
+
+    sample_id: str
+    group_counts: dict[str, int] = field(default_factory=dict)
+    seed: int | None = None
+    metadata: dict[str, str] = field(default_factory=dict)
+    enabled: bool = True
+
+    @property
+    def label(self) -> str:
+        return self.metadata.get("sample", "").strip() or self.sample_id
+
+    def count_for(self, group_id: str) -> int:
+        return int(self.group_counts.get(group_id, 0))
+
+    def copy(self) -> SampleSpec:
+        return SampleSpec(
+            sample_id=self.sample_id,
+            group_counts=dict(self.group_counts),
+            seed=self.seed,
+            metadata=dict(self.metadata),
+            enabled=self.enabled,
+        )
+
+
+@dataclass
 class GeneralSettings:
     molecule: str = DEFAULT_MOLECULE.key
     id_padding: int = 4
@@ -166,6 +205,9 @@ class AppState:
     reference: ReferenceSpec = field(default_factory=ReferenceSpec)
     groups: list[AlignmentGroup] = field(default_factory=list)
     fastq: FastqSpec = field(default_factory=FastqSpec)
+    samples: list[SampleSpec] = field(default_factory=list)
+    metadata: dict[str, str] = field(default_factory=dict)
+    sample_seed_mode: str = SAMPLE_SEED_SHARED
     output: OutputPaths = field(default_factory=OutputPaths)
     current_config_path: str | None = None
     dirty: bool = False
@@ -173,6 +215,10 @@ class AppState:
     @property
     def is_alignment(self) -> bool:
         return self.mode == MODE_ALIGNMENT
+
+    @property
+    def is_cohort(self) -> bool:
+        return self.mode == MODE_ALIGNMENT and bool(self.samples)
 
     def new_batch(self, base_id: str, *, reference: bool = False) -> SequenceBatch:
         molecule = self.settings.molecule_info
@@ -187,6 +233,44 @@ class AppState:
             group_id=group_id,
             composition=molecule.default_composition(),
         )
+
+    def new_sample(self, sample_id: str, *, default_counts: bool = True) -> SampleSpec:
+        counts = (
+            {group.group_id: group.count for group in self.groups}
+            if default_counts
+            else {}
+        )
+        return SampleSpec(sample_id=sample_id, group_counts=counts)
+
+    def add_sample(self, sample: SampleSpec) -> None:
+        if any(item.sample_id == sample.sample_id for item in self.samples):
+            raise ValueError(f"Duplicate sample id: {sample.sample_id}")
+        self.samples.append(sample)
+
+    def remove_sample(self, sample_id: str) -> SampleSpec | None:
+        for index, sample in enumerate(self.samples):
+            if sample.sample_id == sample_id:
+                return self.samples.pop(index)
+        return None
+
+    def sample_by_id(self, sample_id: str) -> SampleSpec | None:
+        for sample in self.samples:
+            if sample.sample_id == sample_id:
+                return sample
+        return None
+
+    def effective_sample_seed(self, sample: SampleSpec, base_seed: int) -> int:
+        if sample.seed is not None:
+            return sample.seed
+        if self.sample_seed_mode == SAMPLE_SEED_INDEPENDENT:
+            return derive_sample_seed(base_seed, sample.sample_id)
+        return base_seed
+
+    def sample_counts(self, sample: SampleSpec) -> dict[str, int]:
+        """Return a count for every current group, defaulting to zero."""
+        return {
+            group.group_id: sample.count_for(group.group_id) for group in self.groups
+        }
 
     def generated_reference_contigs(self) -> list[str]:
         """Return the FASTA identifiers produced for a generated reference."""
@@ -283,6 +367,9 @@ class AppState:
         self.reference = other.reference
         self.groups = other.groups
         self.fastq = other.fastq
+        self.samples = other.samples
+        self.metadata = other.metadata
+        self.sample_seed_mode = other.sample_seed_mode
         self.output = other.output
         self.current_config_path = other.current_config_path
         self.dirty = other.dirty

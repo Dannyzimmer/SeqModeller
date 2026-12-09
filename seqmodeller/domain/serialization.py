@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -9,12 +10,15 @@ from ..errors import ConfigFormatError
 from .fastq import DEFAULT_PROFILE, ENCODINGS, FastqSpec, quality_max
 from .models import (
     MODE_ALIGNMENT,
+    SAMPLE_SEED_INDEPENDENT,
+    SAMPLE_SEED_SHARED,
     AlignmentGroup,
     AppState,
     GeneralSettings,
     InsertSpec,
     ReferenceSpec,
     RepeatSpec,
+    SampleSpec,
     SequenceBatch,
 )
 from .molecules import MOLECULES, get_molecule
@@ -452,6 +456,7 @@ def config_to_state(
         )
 
     state = AppState(settings=settings, batches=batches, fastq=_parse_fastq(data.get("fastq"), issues))
+    _apply_seqmodeller_extensions(state, data, issues)
     return state, issues
 
 
@@ -722,6 +727,7 @@ def alignment_config_to_state(
         groups=groups,
         fastq=_parse_fastq(data.get("fastq"), issues),
     )
+    _apply_seqmodeller_extensions(state, data, issues)
     if state.reference.source == "generate":
         for group in state.groups:
             if group.use_locus:
@@ -794,6 +800,160 @@ def config_for_state(state: AppState) -> dict[str, Any]:
     return state_to_config(state)
 
 
+def sample_to_alignment_config(
+    state: AppState,
+    sample: SampleSpec,
+    seed: int,
+) -> dict[str, Any]:
+    """Build the engine configuration for one cohort sample."""
+    config = state_to_alignment_config(state)
+    config["seed"] = seed
+    groups: list[dict[str, Any]] = []
+    for item in config["groups"]:
+        count = sample.count_for(str(item["id"]))
+        if count <= 0:
+            continue
+        item = dict(item)
+        item["count"] = count
+        groups.append(item)
+    config["groups"] = groups
+    return config
+
+
+def _sample_to_document(sample: SampleSpec) -> dict[str, Any]:
+    return {
+        "sample_id": sample.sample_id,
+        "group_counts": {
+            str(group_id): int(count)
+            for group_id, count in sample.group_counts.items()
+        },
+        "seed": sample.seed,
+        "metadata": {str(key): str(value) for key, value in sample.metadata.items()},
+        "enabled": sample.enabled,
+    }
+
+
+def _parse_samples(value: Any, issues: list[ValidationIssue]) -> list[SampleSpec]:
+    if value is None:
+        return []
+    if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
+        issues.append(ValidationIssue("samples", "must be a JSON array"))
+        return []
+    samples: list[SampleSpec] = []
+    seen: set[str] = set()
+    for index, item in enumerate(value):
+        path = f"samples[{index}]"
+        if not isinstance(item, Mapping):
+            issues.append(ValidationIssue(path, "must be an object"))
+            continue
+        sample_id = str(item.get("sample_id", "")).strip()
+        if not sample_id:
+            issues.append(ValidationIssue(f"{path}.sample_id", "cannot be empty"))
+            continue
+        if sample_id in seen:
+            issues.append(
+                ValidationIssue(f"{path}.sample_id", f"duplicate sample '{sample_id}'")
+            )
+            continue
+        seen.add(sample_id)
+
+        counts: dict[str, int] = {}
+        raw_counts = item.get("group_counts", {})
+        if isinstance(raw_counts, Mapping):
+            for group_id, count in raw_counts.items():
+                key = str(group_id)
+                if isinstance(count, bool) or not isinstance(count, (int, float)):
+                    issues.append(
+                        ValidationIssue(
+                            f"{path}.group_counts.{key}",
+                            "must be an integer",
+                        )
+                    )
+                    continue
+                counts[key] = int(count)
+        elif raw_counts is not None:
+            issues.append(
+                ValidationIssue(f"{path}.group_counts", "must be an object")
+            )
+
+        seed: int | None = None
+        raw_seed = item.get("seed")
+        if raw_seed is not None:
+            if isinstance(raw_seed, bool):
+                issues.append(ValidationIssue(f"{path}.seed", "must be an integer"))
+            else:
+                try:
+                    seed = int(raw_seed)
+                except (TypeError, ValueError):
+                    issues.append(
+                        ValidationIssue(f"{path}.seed", "must be an integer")
+                    )
+        metadata_raw = item.get("metadata", {})
+        metadata = (
+            {str(key): str(value) for key, value in metadata_raw.items()}
+            if isinstance(metadata_raw, Mapping)
+            else {}
+        )
+        if metadata_raw is not None and not isinstance(metadata_raw, Mapping):
+            issues.append(ValidationIssue(f"{path}.metadata", "must be an object"))
+        samples.append(
+            SampleSpec(
+                sample_id=sample_id,
+                group_counts=counts,
+                seed=seed,
+                metadata=metadata,
+                enabled=bool(item.get("enabled", True)),
+            )
+        )
+    return samples
+
+
+def _apply_seqmodeller_extensions(
+    state: AppState, data: Mapping[str, Any], issues: list[ValidationIssue]
+) -> None:
+    raw = data.get("seqmodeller")
+    if not isinstance(raw, Mapping):
+        return
+    state.name = str(raw.get("name", state.name))
+    metadata_raw = raw.get("metadata")
+    if isinstance(metadata_raw, Mapping):
+        state.metadata = {
+            str(key): str(value) for key, value in metadata_raw.items()
+        }
+    elif metadata_raw is not None:
+        issues.append(ValidationIssue("seqmodeller.metadata", "must be an object"))
+    mode = str(raw.get("sample_seed_mode", state.sample_seed_mode)).strip().lower()
+    if mode in (SAMPLE_SEED_SHARED, SAMPLE_SEED_INDEPENDENT):
+        state.sample_seed_mode = mode
+    else:
+        issues.append(
+            ValidationIssue(
+                "seqmodeller.sample_seed_mode",
+                "must be 'shared' or 'independent'",
+            )
+        )
+    state.samples = _parse_samples(raw.get("samples"), issues)
+    if "auto_preview" in raw:
+        state.settings.auto_preview = bool(raw.get("auto_preview"))
+    if "fastq_compressed" in raw:
+        state.fastq.compressed = bool(raw.get("fastq_compressed"))
+
+
+def state_to_saved_config(state: AppState) -> dict[str, Any]:
+    """Engine config plus a SeqModeller metadata block for samples."""
+    config = copy.deepcopy(config_for_state(state))
+    config["seqmodeller"] = {
+        "name": state.name,
+        "mode": state.mode,
+        "metadata": {str(key): str(value) for key, value in state.metadata.items()},
+        "sample_seed_mode": state.sample_seed_mode,
+        "samples": [_sample_to_document(sample) for sample in state.samples],
+        "auto_preview": state.settings.auto_preview,
+        "fastq_compressed": state.fastq.compressed,
+    }
+    return config
+
+
 def state_to_document(state: AppState) -> dict[str, Any]:
     return {
         "name": state.name,
@@ -801,6 +961,9 @@ def state_to_document(state: AppState) -> dict[str, Any]:
         "config": config_for_state(state),
         "auto_preview": state.settings.auto_preview,
         "fastq_compressed": state.fastq.compressed,
+        "metadata": {str(key): str(value) for key, value in state.metadata.items()},
+        "sample_seed_mode": state.sample_seed_mode,
+        "samples": [_sample_to_document(sample) for sample in state.samples],
     }
 
 
@@ -811,4 +974,22 @@ def state_from_document(raw: Mapping[str, Any] | Any) -> tuple[AppState, list[Va
     state.mode = str(data.get("mode", state.mode))
     state.settings.auto_preview = bool(data.get("auto_preview", True))
     state.fastq.compressed = bool(data.get("fastq_compressed", state.fastq.compressed))
+    metadata_raw = data.get("metadata", {})
+    if isinstance(metadata_raw, Mapping):
+        state.metadata = {
+            str(key): str(value) for key, value in metadata_raw.items()
+        }
+    elif metadata_raw is not None:
+        issues.append(ValidationIssue("metadata", "must be an object"))
+    mode = str(data.get("sample_seed_mode", SAMPLE_SEED_SHARED)).strip().lower()
+    if mode not in (SAMPLE_SEED_SHARED, SAMPLE_SEED_INDEPENDENT):
+        issues.append(
+            ValidationIssue(
+                "sample_seed_mode",
+                "must be 'shared' or 'independent'",
+            )
+        )
+        mode = SAMPLE_SEED_SHARED
+    state.sample_seed_mode = mode
+    state.samples = _parse_samples(data.get("samples"), issues)
     return state, issues

@@ -176,6 +176,37 @@ CONVERT_HELP = {
     "seed": "Optional seed for reproducible quality scores and error simulation.",
 }
 
+SAMPLE_HELP = {
+    "intro": (
+        "Samples share the reference genome and the alignment group structure, "
+        "but each sample has its own counts per group. When samples exist, "
+        "Generate builds one dataset per enabled sample."
+    ),
+    "seed_mode": (
+        "Shared uses the base seed for every sample, so query variants and FASTQ "
+        "noise are identical and only the counts differ. Independent derives a "
+        "stable seed per sample. A sample seed always overrides this setting."
+    ),
+    "table": (
+        "One row per sample. Counts are integer sequence counts per alignment "
+        "group and represent the sample profile directly."
+    ),
+    "counts": (
+        "Sequence count for this group in this sample. A value of 0 omits the "
+        "group from the generated dataset while keeping it in the sample sheet."
+    ),
+    "metadata": (
+        "Optional descriptive metadata: sample label, condition, timepoint, "
+        "replica and any additional key/value pairs. It is written to the "
+        "manifest for reproducibility."
+    ),
+    "import": "Replace the current samples with the rows of a CSV sample sheet.",
+    "export": "Save the current samples and counts as a CSV sample sheet.",
+    "add": "Add an empty sample using the current group default counts.",
+    "duplicate": "Duplicate the selected sample and its profile.",
+    "remove": "Remove the selected sample from the cohort.",
+}
+
 VIEWER_HELP = {
     "group": "Select the alignment group to display. Each group is an independent gapped FASTA file.",
     "column_width": (
@@ -199,6 +230,9 @@ EXPORT_HELP = {
     "reference": "Copy the reference genome or proteome FASTA next to the exported files.",
     "stats": "Write a CSV with one row per generated sequence.",
     "fastq": "Export the generated single-end or paired-end FASTQ reads.",
+    "samples_csv": "Write the sample sheet with IDs, metadata and per-group counts.",
+    "manifest": "Write the reproducibility manifest with seeds, versions and file paths.",
+    "checksums": "Include SHA-256 checksums of the exported files in the manifest.",
 }
 
 
