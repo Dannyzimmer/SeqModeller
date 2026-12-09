@@ -629,6 +629,27 @@ def validate_alignment_state(state: AppState) -> list[ValidationIssue]:
             )
         seen.add(group.group_id)
         issues.extend(_validate_alignment_group(group, molecule_key, index))
+
+    if state.reference.source == "generate" and state.reference.batches:
+        available = state.generated_reference_contigs()
+        available_set = set(available)
+        listing = ", ".join(available[:10])
+        if len(available) > 10:
+            listing += ", …"
+        for index, group in enumerate(state.groups):
+            if (
+                group.use_locus
+                and group.locus_contig.strip()
+                and group.locus_contig not in available_set
+            ):
+                issues.append(
+                    ValidationIssue(
+                        f"groups[{index}].locus.contig",
+                        f"'{group.locus_contig}' is not produced by the generated "
+                        f"reference. Use the padded FASTA identifier. Available "
+                        f"contigs: {listing or 'none'}",
+                    )
+                )
     return issues
 
 

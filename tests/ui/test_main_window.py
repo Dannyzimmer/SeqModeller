@@ -237,3 +237,29 @@ def test_reads_tab_is_visible_with_fastq_stats(qapp, tmp_path, monkeypatch):
     assert not window.results.isTabVisible(window.results.reads_index)
     window.state.dirty = False
     window.close()
+
+
+def test_generated_reference_contigs_fill_locus(qapp, tmp_path, monkeypatch):
+    _patch_questions(monkeypatch)
+    window = MainWindow(FakeService(), SessionStore(tmp_path / "session.json"), draft_path=tmp_path / "draft.json")
+    window.auto_preview.setChecked(False)
+    window.state = window._new_alignment_state()
+    window.state.rename_batch("chr1", "synthetic_genome", reference=True)
+    window.state.reference.batches["synthetic_genome"].generate = 2
+    window.state.groups[0].use_locus = True
+    window._refresh_all()
+    labels = [window.sidebar.item(i).text() for i in range(window.sidebar.count())]
+    row = next(i for i, label in enumerate(labels) if label.startswith("G1"))
+    window.sidebar.setCurrentRow(row)
+    combo = window.group_editor.contig
+    items = [combo.itemText(i) for i in range(combo.count())]
+    assert "synthetic_genome0001" in items
+    assert "synthetic_genome0002" in items
+    assert "synthetic_genome" not in items
+
+    combo.setCurrentText("synthetic_genome0002")
+    assert window.state.groups[0].locus_contig == "synthetic_genome0002"
+    window.id_padding.setValue(2)
+    assert window.state.groups[0].locus_contig == "synthetic_genome02"
+    window.state.dirty = False
+    window.close()

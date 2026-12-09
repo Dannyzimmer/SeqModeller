@@ -625,8 +625,7 @@ class MainWindow(QMainWindow):
         self._update_fastq_badge()
         self.stale_banner.setText("")
         self.results.set_alignment_mode(self.state.is_alignment)
-        if self.state.is_alignment and self.state.reference.source == "generate":
-            self._contigs = list(self.state.reference.batches)
+        self._sync_generated_contigs()
         self._refresh_sidebar(select)
         self.splitter.setCollapsible(0, True)
         self._update_title()
@@ -716,6 +715,7 @@ class MainWindow(QMainWindow):
 
     def _global_changed(self, *_args) -> None:
         old_molecule = self.state.settings.molecule
+        old_padding = self.state.settings.id_padding
         new_molecule = str(self.molecule_combo.currentData() or "dna")
         molecule_changed = old_molecule != new_molecule
         if molecule_changed and (
@@ -740,8 +740,10 @@ class MainWindow(QMainWindow):
                 return
         self.state.settings.molecule = new_molecule
         self.state.settings.id_padding = self.id_padding.value()
+        padding_changed = old_padding != self.state.settings.id_padding
         self.state.settings.seq_wrap = self.seq_wrap.value() or None
         self.state.settings.auto_preview = self.auto_preview.isChecked()
+        self._sync_generated_contigs(refresh_group=padding_changed)
         if molecule_changed:
             self._reset_compositions_for_molecule()
             if not molecule.nucleic and self.state.fastq.enabled:
@@ -782,10 +784,36 @@ class MainWindow(QMainWindow):
         for group in self.state.groups:
             group.composition = dict(composition)
 
+    def _sync_generated_contigs(self, *, refresh_group: bool = False) -> None:
+        """Keep the locus dropdown in sync with the generated FASTA IDs."""
+        generated = (
+            self.state.is_alignment
+            and self.state.reference.source == "generate"
+        )
+        if not generated:
+            if (
+                self.state.is_alignment
+                and self.state.reference.source == "fasta"
+                and self.state.reference.path != self._catalog_path
+            ):
+                self._contigs = []
+            return
+        for group in self.state.groups:
+            if group.use_locus:
+                group.locus_contig = self.state.remap_generated_locus_contig(
+                    group.locus_contig
+                )
+        self._contigs = self.state.generated_reference_contigs()
+        if (
+            refresh_group
+            and self._current_sidebar is not None
+            and self._current_sidebar[0] == "group"
+        ):
+            self._load_selected_editor()
+
     def _on_editor_changed(self) -> None:
         self._update_sidebar_labels()
-        if self.state.is_alignment and self.state.reference.source == "generate":
-            self._contigs = list(self.state.reference.batches)
+        self._sync_generated_contigs()
         reference_path = self.state.reference.path
         if (
             self.state.is_alignment

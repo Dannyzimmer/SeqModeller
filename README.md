@@ -208,6 +208,12 @@ A group can use a specific locus instead of a random region:
 "locus": {"contig": "chr1", "start": 1001, "end": 2000}
 ```
 
+For a generated reference, the contig is the batch `base_id` followed by the
+zero-padded sequence index. For example, with `id_padding: 4`, a batch with
+`base_id: "synthetic_genome"` and `generate: 1` produces the contig
+`synthetic_genome0001`, which is the name to use in the locus. The GUI lists
+these generated identifiers in the **Contig** field.
+
 The app can inspect an existing FASTA and list its contigs through
 `fastamodeller catalog`.
 

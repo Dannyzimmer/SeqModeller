@@ -5,7 +5,7 @@ import pytest
 from seqmodeller.domain.models import AppState, InsertSpec, RepeatSpec
 from seqmodeller.domain.molecules import PROTEIN, RNA
 from seqmodeller.domain.serialization import config_to_state, state_to_config
-from seqmodeller.domain.validation import has_errors, validate_state
+from seqmodeller.domain.validation import has_errors, validate_experiment, validate_state
 from seqmodeller.errors import ConfigFormatError
 
 
@@ -159,3 +159,86 @@ def test_alignment_validation_rejects_incompatible_variation():
     issues = validate_experiment(state)
     assert has_errors(issues)
     assert any("incompatible" in issue.message for issue in issues)
+
+
+def _generated_alignment_config(contig: str, generate: int = 1, padding: int = 4) -> dict:
+    return {
+        "molecule": "dna",
+        "id_padding": padding,
+        "seed": 1,
+        "genome": {
+            "source": "generate",
+            "sequences": [
+                {
+                    "base_id": "synthetic_genome",
+                    "generate": generate,
+                    "min_len": 500,
+                    "max_len": 500,
+                }
+            ],
+        },
+        "groups": [
+            {
+                "id": "G1",
+                "count": 1,
+                "identity": 0.95,
+                "proportion": {"A": 0.25, "T": 0.25, "C": 0.25, "G": 0.25},
+                "locus": {"contig": contig, "start": 1, "end": 100},
+            }
+        ],
+    }
+
+
+def test_generated_reference_contigs_use_padding_and_counts():
+    from seqmodeller.domain.models import MODE_ALIGNMENT
+
+    state = AppState(mode=MODE_ALIGNMENT)
+    batch = state.new_batch("synthetic_genome")
+    batch.generate = 2
+    state.reference.batches[batch.base_id] = batch
+    assert state.generated_reference_contigs() == [
+        "synthetic_genome0001",
+        "synthetic_genome0002",
+    ]
+    state.settings.id_padding = 0
+    assert state.generated_reference_contigs() == [
+        "synthetic_genome1",
+        "synthetic_genome2",
+    ]
+    batch.generate = 0
+    assert state.generated_reference_contigs() == []
+
+
+def test_generated_locus_is_migrated_from_base_id():
+    from seqmodeller.domain.serialization import alignment_config_to_state
+
+    state, issues = alignment_config_to_state(
+        _generated_alignment_config("synthetic_genome")
+    )
+    assert not issues
+    assert state.groups[0].locus_contig == "synthetic_genome0001"
+
+
+def test_generated_locus_padding_change_is_remapped():
+    from seqmodeller.domain.serialization import alignment_config_to_state
+
+    state, _issues = alignment_config_to_state(
+        _generated_alignment_config("synthetic_genome0001")
+    )
+    state.settings.id_padding = 2
+    assert (
+        state.remap_generated_locus_contig(state.groups[0].locus_contig)
+        == "synthetic_genome01"
+    )
+
+
+def test_ambiguous_generated_locus_is_rejected():
+    from seqmodeller.domain.serialization import alignment_config_to_state
+
+    state, _issues = alignment_config_to_state(
+        _generated_alignment_config("synthetic_genome", generate=2)
+    )
+    assert state.groups[0].locus_contig == "synthetic_genome"
+    issues = validate_experiment(state)
+    assert has_errors(issues)
+    assert any("padded FASTA identifier" in issue.message for issue in issues)

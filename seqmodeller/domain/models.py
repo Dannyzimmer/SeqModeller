@@ -188,6 +188,44 @@ class AppState:
             composition=molecule.default_composition(),
         )
 
+    def generated_reference_contigs(self) -> list[str]:
+        """Return the FASTA identifiers produced for a generated reference."""
+        padding = max(0, self.settings.id_padding)
+        names: list[str] = []
+        for batch in self.reference.batches.values():
+            for index in range(1, max(0, batch.generate) + 1):
+                names.append(f"{batch.base_id}{str(index).rjust(padding, '0')}")
+        return names
+
+    def remap_generated_locus_contig(self, contig: str) -> str:
+        """Map a batch base ID or stale padding to the current contig ID."""
+        if self.reference.source != "generate" or not contig:
+            return contig
+        available = self.generated_reference_contigs()
+        if contig in available:
+            return contig
+        padding = max(0, self.settings.id_padding)
+        best: tuple[int, str] | None = None
+        for base_id, batch in self.reference.batches.items():
+            if contig == base_id:
+                if batch.generate == 1:
+                    candidate = f"{base_id}{str(1).rjust(padding, '0')}"
+                    if best is None or len(base_id) > best[0]:
+                        best = (len(base_id), candidate)
+                continue
+            if not contig.startswith(base_id):
+                continue
+            suffix = contig[len(base_id) :]
+            if not suffix.isdigit():
+                continue
+            index = int(suffix)
+            if not 1 <= index <= batch.generate:
+                continue
+            candidate = f"{base_id}{str(index).rjust(padding, '0')}"
+            if best is None or len(base_id) > best[0]:
+                best = (len(base_id), candidate)
+        return best[1] if best is not None else contig
+
     def add_batch(self, batch: SequenceBatch, *, reference: bool = False) -> None:
         target = self.reference.batches if reference else self.batches
         if batch.base_id in target:

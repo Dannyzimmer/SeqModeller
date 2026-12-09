@@ -91,7 +91,11 @@ ALIGNMENT_HELP = {
     ),
     "region_min": "Minimum length of the random reference region selected for this group.",
     "region_max": "Maximum length of the random reference region selected for this group.",
-    "contig": "Reference contig name used for the explicit locus.",
+    "contig": (
+        "Reference contig name used for the explicit locus. For a generated "
+        "reference, use the FASTA identifier (batch base ID plus zero-padded "
+        "index, for example synthetic_genome0001), not just the base ID."
+    ),
     "locus_start": "1-based inclusive start coordinate of the reference interval.",
     "locus_end": "1-based inclusive end coordinate of the reference interval.",
     "identity": (

@@ -241,3 +241,21 @@ def test_fastq_conversion_from_fasta(tmp_path):
     stats = analyze_fastq(output)
     assert stats.read_count == 3
     assert stats.length_counts == {4: 3}
+
+
+def test_generated_reference_locus_uses_padded_contig(tmp_path):
+    service = RunService(fastq_cli(), WorkspaceManager(tmp_path / "cache"))
+    state = make_alignment_state()
+    contig = state.generated_reference_contigs()[0]
+    assert contig == "chr10001"
+    group = state.groups[0]
+    group.use_locus = True
+    group.locus_contig = contig
+    group.locus_start = 1
+    group.locus_end = 100
+    group.count = 1
+    group.variable_positions = 0.0
+    result = service.run(state, sampled=False)
+    assert result.is_alignment
+    assert result.alignment_report is not None
+    assert result.alignment_report.groups[0].locus.startswith("chr10001:")

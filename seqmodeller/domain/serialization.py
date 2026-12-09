@@ -722,6 +722,12 @@ def alignment_config_to_state(
         groups=groups,
         fastq=_parse_fastq(data.get("fastq"), issues),
     )
+    if state.reference.source == "generate":
+        for group in state.groups:
+            if group.use_locus:
+                group.locus_contig = state.remap_generated_locus_contig(
+                    group.locus_contig
+                )
     return state, issues
 
 
