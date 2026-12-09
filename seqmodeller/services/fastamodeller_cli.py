@@ -71,28 +71,50 @@ class FastamodellerCli:
         except ValueError:
             parts = (0, 0)
         if parts < (1, 4):
+            if is_frozen():
+                hint = (
+                    "This SeqModeller build bundles fastamodeller. Reinstall "
+                    "SeqModeller with a build that includes fastamodeller 1.4.0 "
+                    "or newer."
+                )
+            else:
+                hint = (
+                    "The app is running with this interpreter:\n"
+                    f"  {sys.executable}\n"
+                    "Install a compatible version into that environment with:\n"
+                    f"  {sys.executable} -m pip install --upgrade 'fastamodeller>=1.4.0'"
+                )
             raise GeneratorUnavailable(
                 f"SeqModeller requires fastamodeller 1.4.0 or newer (found {version}).\n"
-                "Install it with: pip install 'fastamodeller>=1.4.0'"
+                f"{hint}\n"
+                "If you use pipx, conda or a launcher with a different PATH, "
+                "point FASTAMODELLER_BIN to a compatible fastamodeller executable."
             )
 
     def version(self) -> str:
         if self._cached_version is not None:
             return self._cached_version
         try:
-            result = subprocess.run(
-                [*self._resolve_command(), "--version"],
-                capture_output=True,
-                text=True,
-                timeout=15,
-                check=False,
-            )
-            output = (result.stdout or result.stderr).strip()
-            if result.returncode == 0 and output:
-                self._cached_version = output.rsplit(" ", 1)[-1].lstrip("v")
-                return self._cached_version
-        except (OSError, subprocess.SubprocessError):
-            pass
+            command: list[str] | None = self._resolve_command()
+        except GeneratorUnavailable:
+            command = None
+        if self._cached_version is not None:
+            return self._cached_version
+        if command is not None:
+            try:
+                result = subprocess.run(
+                    [*command, "--version"],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+                output = (result.stdout or result.stderr).strip()
+                if result.returncode == 0 and output:
+                    self._cached_version = output.rsplit(" ", 1)[-1].lstrip("v")
+                    return self._cached_version
+            except (OSError, subprocess.SubprocessError):
+                pass
         try:
             self._cached_version = metadata.version("fastamodeller")
         except metadata.PackageNotFoundError:
@@ -408,6 +430,15 @@ class FastamodellerCli:
             message = self._clean_error(stderr)
             if not message:
                 message = f"fastamodeller exited with code {process.returncode}"
+            lowered = message.lower()
+            if "fastq" in lowered and (
+                "no such option" in lowered or "no such command" in lowered
+            ):
+                raise GeneratorUnavailable(
+                    "The selected fastamodeller build does not support FASTQ. "
+                    "Install a build with FASTQ support or point FASTAMODELLER_BIN "
+                    "to one.\n" + message
+                )
             raise GenerationError(message)
 
         return GenerationOutcome(
@@ -422,33 +453,99 @@ class FastamodellerCli:
 
         configured = os.environ.get("FASTAMODELLER_BIN", "").strip()
         if configured:
-            return shlex.split(configured)
+            self._command = shlex.split(configured)
+            return self._command
 
-        # Prefer the package available in the running environment.  This keeps
-        # the GUI and the CLI on the same build (including newer features such
-        # as FASTQ) instead of picking an unrelated global console script.
+        candidates = self._candidate_commands()
+        if not candidates:
+            raise GeneratorUnavailable(
+                "The fastamodeller command line tool was not found.\n"
+                "Install it with: pip install 'fastamodeller>=1.4.0'"
+            )
+        self._command = self._select_candidate(candidates)
+        return self._command
+
+    def _candidate_commands(self) -> list[list[str]]:
+        """Return every plausible fastamodeller invocation, best first."""
+        candidates: list[list[str]] = []
+
+        # The package installed in the running environment.  This is the most
+        # common case for a venv/conda install or a frozen bundle.
         try:
             has_package = util.find_spec("fastamodeller") is not None
         except (ImportError, ValueError):
             has_package = False
-
         if has_package:
             if is_frozen():
-                self._command = [sys.executable, "--fastamodeller"]
+                candidates.append([sys.executable, "--fastamodeller"])
             else:
-                self._command = [sys.executable, "-m", "fastamodeller"]
-            return self._command
+                candidates.append([sys.executable, "-m", "fastamodeller"])
 
+        # Console scripts visible on PATH (pipx shims, conda, user installs).
         for executable in ("fastamodeller", "fastaModeller"):
             found = shutil.which(executable)
             if found:
-                self._command = [found]
-                return self._command
+                command = [found]
+                if command not in candidates:
+                    candidates.append(command)
+        return candidates
 
-        raise GeneratorUnavailable(
-            "The fastamodeller command line tool was not found.\n"
-            "Install it with: pip install 'fastamodeller>=1.4.0'"
+    def _select_candidate(self, candidates: list[list[str]]) -> list[str]:
+        """Pick the newest executable, preferring FASTQ support on ties."""
+        probed: list[tuple[list[str], tuple[int, int, int]]] = []
+        for command in candidates:
+            parsed = self._probe_version(command)
+            if parsed is not None:
+                probed.append((command, parsed))
+        if not probed:
+            return candidates[0]
+        newest = max(parsed for _command, parsed in probed)
+        top = [command for command, parsed in probed if parsed == newest]
+        chosen = top[0]
+        if len(top) > 1:
+            for command in top:
+                if self._probe_fastq(command):
+                    chosen = command
+                    break
+        self._cached_version = ".".join(str(part) for part in newest)
+        return chosen
+
+    def _probe_version(self, command: list[str]) -> tuple[int, int, int] | None:
+        try:
+            result = subprocess.run(
+                [*command, "--version"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if result.returncode != 0:
+            return None
+        match = re.search(
+            r"(\d+)\.(\d+)(?:\.(\d+))?", (result.stdout or result.stderr)
         )
+        if match is None:
+            return None
+        return (
+            int(match.group(1)),
+            int(match.group(2)),
+            int(match.group(3) or 0),
+        )
+
+    def _probe_fastq(self, command: list[str]) -> bool:
+        try:
+            result = subprocess.run(
+                [*command, "generate", "--help"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        return "--fastq-out" in (result.stdout or "") + (result.stderr or "")
 
     @staticmethod
     def _clean_error(stderr: str) -> str:

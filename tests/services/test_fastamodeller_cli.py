@@ -92,3 +92,39 @@ def test_missing_command_reports_clear_error(tmp_path: Path):
                 config=sample_config(), fasta_path=tmp_path / "out.fasta"
             )
         )
+
+
+def test_resolver_prefers_newer_candidate(monkeypatch):
+    cli = FastamodellerCli()
+    versions = {"/old": (1, 3, 0), "/new": (1, 4, 0)}
+    monkeypatch.setattr(cli, "_probe_version", lambda command: versions.get(command[0]))
+    monkeypatch.setattr(cli, "_probe_fastq", lambda command: command[0] == "/new")
+    assert cli._select_candidate([["/old"], ["/new"]]) == ["/new"]
+    assert cli._cached_version == "1.4.0"
+
+
+def test_resolver_prefers_fastq_on_version_tie(monkeypatch):
+    cli = FastamodellerCli()
+    monkeypatch.setattr(cli, "_probe_version", lambda command: (1, 4, 0))
+    monkeypatch.setattr(
+        cli, "_probe_fastq", lambda command: command[0] == "/with-fastq"
+    )
+    assert cli._select_candidate([["/without"], ["/with-fastq"]]) == ["/with-fastq"]
+
+
+def test_resolver_falls_back_to_first_when_unknown(monkeypatch):
+    cli = FastamodellerCli()
+    monkeypatch.setattr(cli, "_probe_version", lambda command: None)
+    assert cli._select_candidate([["/a"], ["/b"]]) == ["/a"]
+
+
+def test_ensure_available_reports_environment(monkeypatch):
+    cli = FastamodellerCli()
+    monkeypatch.setattr(cli, "_resolve_command", lambda: ["fastamodeller"])
+    monkeypatch.setattr(cli, "version", lambda: "1.3.0")
+    with pytest.raises(GeneratorUnavailable) as excinfo:
+        cli.ensure_available()
+    message = str(excinfo.value)
+    assert "1.3.0" in message
+    assert "pip install" in message
+    assert "FASTAMODELLER_BIN" in message
