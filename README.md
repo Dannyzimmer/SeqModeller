@@ -27,7 +27,39 @@ synthetic DNA, RNA and protein sequences. It is a PyQt6 frontend for the
 
 - Python 3.10 or newer.
 - PyQt6.
-- `fastamodeller>=1.4.0`.
+- `fastamodeller>=1.4.0` with FASTQ support for FASTQ output.
+
+### `which fastamodeller` shows a different version
+
+SeqModeller always runs the `fastamodeller` CLI from the Python environment that
+runs the app, which is not necessarily the first `fastamodeller` on your shell
+`PATH` (pipx, conda base, another venv, a desktop launcher). Check the version
+inside the app environment with:
+
+```bash
+python -c "import fastamodeller; print(fastamodeller.__version__, fastamodeller.__file__)"
+```
+
+If it is older than 1.4.0, upgrade that interpreter:
+
+```bash
+python -m pip install --upgrade 'fastamodeller>=1.4.0'
+```
+
+For a local checkout that already includes FASTQ, install it in editable mode:
+
+```bash
+python -m pip install --upgrade --no-deps -e /path/to/fastaModeller
+```
+
+As a last resort, point the app at a compatible executable:
+
+```bash
+export FASTAMODELLER_BIN=/path/to/fastamodeller
+```
+
+The app also probes the available installations and selects the newest one,
+preferring a build that supports `--fastq-out` when versions tie.
 
 ## Installation
 
