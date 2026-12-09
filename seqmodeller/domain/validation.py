@@ -7,6 +7,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from .fastq import ENCODINGS, FastqSpec, quality_max
 from .models import AppState, InsertSpec, RepeatSpec, SequenceBatch
 from .molecules import MOLECULES, get_molecule
 
@@ -239,6 +240,158 @@ def validate_batch(batch: SequenceBatch, molecule_key: str) -> list[ValidationIs
     return issues
 
 
+def validate_fastq_spec(spec: FastqSpec, molecule_key: str) -> list[ValidationIssue]:
+    """Validate FASTQ settings against the molecule and encoding rules."""
+    if not spec.enabled:
+        return []
+    issues: list[ValidationIssue] = []
+    molecule = get_molecule(molecule_key)
+    if not molecule.nucleic:
+        issues.append(
+            ValidationIssue(
+                "fastq",
+                "FASTQ output is only available for DNA or RNA, not " + molecule.label,
+            )
+        )
+        return issues
+
+    if spec.encoding not in ENCODINGS:
+        issues.append(
+            ValidationIssue(
+                "fastq.encoding",
+                "must be one of: " + ", ".join(ENCODINGS),
+            )
+        )
+        return issues
+    limit = quality_max(spec.encoding)
+
+    if spec.paired_end:
+        if spec.read_length is None:
+            issues.append(
+                ValidationIssue(
+                    "fastq.read_length",
+                    "read length is required for paired-end FASTQ",
+                )
+            )
+        elif spec.read_length < 1:
+            issues.append(
+                ValidationIssue("fastq.read_length", "must be at least 1")
+            )
+        if spec.pairs_per_sequence < 1:
+            issues.append(
+                ValidationIssue("fastq.pairs_per_sequence", "must be at least 1")
+            )
+        if spec.insert_min < 1 or spec.insert_max < 1:
+            issues.append(
+                ValidationIssue("fastq.insert_size", "insert sizes must be at least 1")
+            )
+        if spec.insert_min > spec.insert_max:
+            issues.append(
+                ValidationIssue(
+                    "fastq.insert_size.min",
+                    "cannot be greater than insert_size.max",
+                )
+            )
+        if not spec.insert_min <= spec.insert_mean <= spec.insert_max:
+            issues.append(
+                ValidationIssue(
+                    "fastq.insert_size.mean",
+                    "must be between insert_size.min and insert_size.max",
+                )
+            )
+        if spec.read_length is not None and spec.insert_min < spec.read_length:
+            issues.append(
+                ValidationIssue(
+                    "fastq.insert_size.min",
+                    "cannot be lower than the read length",
+                )
+            )
+    elif spec.read_length is not None and spec.read_length < 1:
+        issues.append(ValidationIssue("fastq.read_length", "must be at least 1"))
+
+    issues.extend(_validate_quality(spec, limit))
+
+    if spec.simulate_errors:
+        issues.append(
+            ValidationIssue(
+                "fastq.simulate_errors",
+                "Simulated errors are written only to FASTQ reads; FASTA, genome "
+                "and aligned outputs keep the error-free sequences.",
+                WARNING,
+            )
+        )
+    return issues
+
+
+def _validate_quality(spec: FastqSpec, limit: int) -> list[ValidationIssue]:
+    issues: list[ValidationIssue] = []
+    mode = spec.quality_mode
+    if mode == "constant":
+        if not 0 <= spec.quality_value <= limit:
+            issues.append(
+                ValidationIssue(
+                    "fastq.quality.value",
+                    f"must be between 0 and {limit} for {spec.encoding}",
+                )
+            )
+    elif mode == "profile":
+        if not spec.quality_scores:
+            issues.append(
+                ValidationIssue("fastq.quality.scores", "cannot be empty")
+            )
+        for position, score in enumerate(spec.quality_scores):
+            if not 0 <= score <= limit:
+                issues.append(
+                    ValidationIssue(
+                        f"fastq.quality.scores[{position}]",
+                        f"must be between 0 and {limit} for {spec.encoding}",
+                    )
+                )
+                break
+    elif mode == "uniform":
+        if spec.quality_min < 0 or spec.quality_max > limit:
+            issues.append(
+                ValidationIssue(
+                    "fastq.quality",
+                    f"must satisfy 0 <= min <= max <= {limit}",
+                )
+            )
+        elif spec.quality_min > spec.quality_max:
+            issues.append(
+                ValidationIssue(
+                    "fastq.quality.min",
+                    "cannot be greater than quality max",
+                )
+            )
+    elif mode == "normal":
+        if spec.quality_sd < 0:
+            issues.append(
+                ValidationIssue("fastq.quality.sd", "must be zero or greater")
+            )
+        if spec.quality_min < 0 or spec.quality_max > limit:
+            issues.append(
+                ValidationIssue(
+                    "fastq.quality",
+                    f"must satisfy 0 <= min <= mean <= max <= {limit}",
+                )
+            )
+        elif not spec.quality_min <= spec.quality_mean <= spec.quality_max:
+            issues.append(
+                ValidationIssue(
+                    "fastq.quality.mean",
+                    "must be between quality min and quality max",
+                )
+            )
+    else:
+        issues.append(
+            ValidationIssue(
+                "fastq.quality.mode",
+                "must be constant, profile, uniform or normal",
+            )
+        )
+    return issues
+
+
 def validate_state(state: AppState) -> list[ValidationIssue]:
     issues: list[ValidationIssue] = []
     molecule_key = state.settings.molecule
@@ -261,6 +414,7 @@ def validate_state(state: AppState) -> list[ValidationIssue]:
         )
     if state.settings.seed is not None and state.settings.seed < 0:
         issues.append(ValidationIssue("seed", "must be zero or greater"))
+    issues.extend(validate_fastq_spec(state.fastq, molecule_key))
     if not state.batches:
         issues.append(ValidationIssue("sequences", "add at least one sequence batch"))
     for batch in state.batches.values():
@@ -438,6 +592,7 @@ def validate_alignment_state(state: AppState) -> list[ValidationIssue]:
         )
     if state.settings.seed is not None and state.settings.seed < 0:
         issues.append(ValidationIssue("seed", "must be zero or greater"))
+    issues.extend(validate_fastq_spec(state.fastq, molecule_key))
 
     if state.reference.source == "fasta":
         if not state.reference.path.strip():

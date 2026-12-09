@@ -6,6 +6,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from ..errors import ConfigFormatError
+from .fastq import DEFAULT_PROFILE, ENCODINGS, FastqSpec, quality_max
 from .models import (
     MODE_ALIGNMENT,
     AlignmentGroup,
@@ -181,6 +182,195 @@ def _parse_insert(
     )
 
 
+def _to_bool(value: Any, field: str, default: bool, issues: list[ValidationIssue]) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in {"true", "yes", "1"}:
+            return True
+        if text in {"false", "no", "0"}:
+            return False
+    issues.append(ValidationIssue(field, "must be a boolean"))
+    return default
+
+
+def _parse_fastq(value: Any, issues: list[ValidationIssue]) -> FastqSpec:
+    """Parse the optional ``fastq`` block, tolerating legacy configs."""
+    if value is None:
+        return FastqSpec()
+    if not isinstance(value, Mapping):
+        issues.append(ValidationIssue("fastq", "must be an object"))
+        return FastqSpec()
+
+    spec = FastqSpec(enabled=True)
+    encoding = str(value.get("encoding", spec.encoding)).strip().lower()
+    if encoding not in ENCODINGS:
+        issues.append(
+            ValidationIssue(
+                "fastq.encoding",
+                "must be one of: " + ", ".join(ENCODINGS),
+            )
+        )
+        encoding = spec.encoding
+    spec.encoding = encoding
+    limit = quality_max(encoding)
+    spec.quality_max = limit
+
+    read_length_raw = value.get("read_length")
+    if read_length_raw is None or read_length_raw is False:
+        spec.read_length = None
+    else:
+        try:
+            parsed_length = int(read_length_raw)
+        except (TypeError, ValueError):
+            issues.append(
+                ValidationIssue("fastq.read_length", f"must be an integer, got {read_length_raw!r}")
+            )
+        else:
+            if parsed_length < 1:
+                issues.append(ValidationIssue("fastq.read_length", "must be at least 1"))
+            spec.read_length = parsed_length
+
+    spec.paired_end = _to_bool(value.get("paired_end"), "fastq.paired_end", False, issues)
+    spec.pairs_per_sequence = _to_int(
+        value.get("pairs_per_sequence", 1),
+        "fastq.pairs_per_sequence",
+        1,
+        issues,
+        minimum=1,
+    )
+    spec.simulate_errors = _to_bool(
+        value.get("simulate_errors"), "fastq.simulate_errors", False, issues
+    )
+
+    quality_raw = value.get("quality")
+    if isinstance(quality_raw, Mapping):
+        mode = str(quality_raw.get("mode", "")).strip().lower()
+        if not mode:
+            if quality_raw.get("scores") is not None:
+                mode = "profile"
+            elif quality_raw.get("mean") is not None:
+                mode = "normal"
+            elif quality_raw.get("min") is not None or quality_raw.get("max") is not None:
+                mode = "uniform"
+            else:
+                mode = "constant"
+        if mode not in {"constant", "profile", "uniform", "normal"}:
+            issues.append(
+                ValidationIssue(
+                    "fastq.quality.mode",
+                    "must be constant, profile, uniform or normal",
+                )
+            )
+            mode = "constant"
+        spec.quality_mode = mode
+        if mode == "constant":
+            spec.quality_value = _to_int(
+                quality_raw.get("value", 30),
+                "fastq.quality.value",
+                30,
+                issues,
+                minimum=0,
+            )
+        elif mode == "profile":
+            raw_scores = quality_raw.get("scores")
+            scores: list[int] = []
+            if isinstance(raw_scores, Sequence) and not isinstance(raw_scores, (str, bytes)):
+                for position, score in enumerate(raw_scores):
+                    scores.append(
+                        _to_int(
+                            score,
+                            f"fastq.quality.scores[{position}]",
+                            30,
+                            issues,
+                            minimum=0,
+                        )
+                    )
+            else:
+                issues.append(
+                    ValidationIssue("fastq.quality.scores", "must be a JSON array")
+                )
+            spec.quality_scores = scores or list(DEFAULT_PROFILE)
+        elif mode == "uniform":
+            spec.quality_min = _to_int(
+                quality_raw.get("min", 0),
+                "fastq.quality.min",
+                0,
+                issues,
+                minimum=0,
+            )
+            spec.quality_max = _to_int(
+                quality_raw.get("max", limit),
+                "fastq.quality.max",
+                limit,
+                issues,
+                minimum=0,
+            )
+        elif mode == "normal":
+            spec.quality_mean = _to_float(
+                quality_raw.get("mean", 35.0),
+                "fastq.quality.mean",
+                35.0,
+                issues,
+            )
+            spec.quality_sd = _to_float(
+                quality_raw.get("sd", 3.0),
+                "fastq.quality.sd",
+                3.0,
+                issues,
+                minimum=0.0,
+            )
+            spec.quality_min = _to_int(
+                quality_raw.get("min", 0),
+                "fastq.quality.min",
+                0,
+                issues,
+                minimum=0,
+            )
+            spec.quality_max = _to_int(
+                quality_raw.get("max", limit),
+                "fastq.quality.max",
+                limit,
+                issues,
+                minimum=0,
+            )
+    elif isinstance(quality_raw, (int, float)) and not isinstance(quality_raw, bool):
+        spec.quality_mode = "constant"
+        spec.quality_value = int(quality_raw)
+
+    insert_raw = value.get("insert_size")
+    if isinstance(insert_raw, Mapping):
+        spec.insert_min = _to_int(
+            insert_raw.get("min", spec.insert_min),
+            "fastq.insert_size.min",
+            spec.insert_min,
+            issues,
+            minimum=1,
+        )
+        spec.insert_max = _to_int(
+            insert_raw.get("max", spec.insert_max),
+            "fastq.insert_size.max",
+            spec.insert_max,
+            issues,
+            minimum=1,
+        )
+        spec.insert_mean = _to_float(
+            insert_raw.get("mean", spec.insert_mean),
+            "fastq.insert_size.mean",
+            spec.insert_mean,
+            issues,
+        )
+    elif spec.paired_end:
+        read_length = spec.read_length or 100
+        spec.insert_min = read_length
+        spec.insert_max = max(read_length * 2, read_length)
+        spec.insert_mean = (spec.insert_min + spec.insert_max) / 2
+    return spec
+
+
 def config_to_state(
     raw: Mapping[str, Any] | Any,
 ) -> tuple[AppState, list[ValidationIssue]]:
@@ -261,14 +451,14 @@ def config_to_state(
             inserts=inserts,
         )
 
-    state = AppState(settings=settings, batches=batches)
+    state = AppState(settings=settings, batches=batches, fastq=_parse_fastq(data.get("fastq"), issues))
     return state, issues
 
 
 def state_to_config(state: AppState) -> dict[str, Any]:
     """Serialize the application state to the fastamodeller schema."""
     molecule = state.settings.molecule_info
-    return {
+    config: dict[str, Any] = {
         "molecule": molecule.key,
         "id_padding": state.settings.id_padding,
         "seq_wrap": state.settings.seq_wrap if state.settings.seq_wrap is not None else False,
@@ -308,6 +498,9 @@ def state_to_config(state: AppState) -> dict[str, Any]:
             for batch in state.batches.values()
         ],
     }
+    if state.fastq.enabled:
+        config["fastq"] = state.fastq.to_config()
+    return config
 
 
 def _batch_to_config(batch: SequenceBatch, molecule_key: str) -> dict[str, Any]:
@@ -527,6 +720,7 @@ def alignment_config_to_state(
         settings=settings,
         reference=reference,
         groups=groups,
+        fastq=_parse_fastq(data.get("fastq"), issues),
     )
     return state, issues
 
@@ -575,7 +769,7 @@ def state_to_alignment_config(state: AppState) -> dict[str, Any]:
             }
         groups.append(item)
 
-    return {
+    config: dict[str, Any] = {
         "molecule": molecule_key,
         "seed": state.settings.seed if state.settings.seed is not None else False,
         "id_padding": state.settings.id_padding,
@@ -583,6 +777,9 @@ def state_to_alignment_config(state: AppState) -> dict[str, Any]:
         "genome": genome,
         "groups": groups,
     }
+    if state.fastq.enabled:
+        config["fastq"] = state.fastq.to_config()
+    return config
 
 
 def config_for_state(state: AppState) -> dict[str, Any]:
@@ -597,6 +794,7 @@ def state_to_document(state: AppState) -> dict[str, Any]:
         "mode": state.mode,
         "config": config_for_state(state),
         "auto_preview": state.settings.auto_preview,
+        "fastq_compressed": state.fastq.compressed,
     }
 
 
@@ -606,4 +804,5 @@ def state_from_document(raw: Mapping[str, Any] | Any) -> tuple[AppState, list[Va
     state.name = str(data.get("name", state.name))
     state.mode = str(data.get("mode", state.mode))
     state.settings.auto_preview = bool(data.get("auto_preview", True))
+    state.fastq.compressed = bool(data.get("fastq_compressed", state.fastq.compressed))
     return state, issues

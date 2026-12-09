@@ -15,6 +15,8 @@ class GenerationRequest:
     report_path: Path | None = None
     config_path: Path | None = None
     seed: int | None = None
+    fastq_path: Path | None = None
+    fastq_r2_path: Path | None = None
 
 
 @dataclass(frozen=True)

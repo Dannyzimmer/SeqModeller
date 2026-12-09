@@ -24,6 +24,7 @@ class ExportOptions:
     write_aligned: bool = True
     write_reference: bool = True
     write_stats: bool = False
+    write_fastq: bool = True
 
 
 def _safe_prefix(value: str) -> str:
@@ -83,6 +84,16 @@ class ExportService:
                 _copy(source, target)
                 written.append(target)
 
+        if options.write_fastq and result.fastq_r1_path is not None:
+            suffix = "".join(result.fastq_r1_path.suffixes) or ".fastq"
+            target = destination / f"{prefix}_R1{suffix}"
+            _copy(result.fastq_r1_path, target)
+            written.append(target)
+            if result.fastq_r2_path is not None:
+                target_r2 = destination / f"{prefix}_R2{suffix}"
+                _copy(result.fastq_r2_path, target_r2)
+                written.append(target_r2)
+
         if options.write_config:
             if state.mode == MODE_ALIGNMENT:
                 config = state_to_alignment_config(state)
@@ -105,6 +116,10 @@ class ExportService:
             target = destination / f"{prefix}_stats.csv"
             _write_stats(result, target)
             written.append(target)
+            if result.fastq_stats is not None:
+                fastq_target = destination / f"{prefix}_fastq_stats.csv"
+                _write_fastq_stats(result, fastq_target)
+                written.append(fastq_target)
 
         return written
 
@@ -137,3 +152,43 @@ def _write_stats(result: RunResult, target: Path) -> None:
             writer.writerows(rows)
     except OSError as exc:
         raise OutputError(f"Could not write stats file: {exc}") from exc
+
+
+def _write_fastq_stats(result: RunResult, target: Path) -> None:
+    stats = result.fastq_stats
+    if stats is None:
+        return
+    fields = [
+        "id",
+        "read",
+        "group",
+        "pair",
+        "length",
+        "mean_quality",
+        "min_quality",
+        "simulated_errors",
+        "fragment_start",
+        "fragment_end",
+    ]
+    rows = [
+        {
+            "id": read.identifier,
+            "read": read.read_number,
+            "group": read.group,
+            "pair": read.pair_index,
+            "length": len(read.sequence),
+            "mean_quality": f"{read.mean_quality:.2f}",
+            "min_quality": read.min_quality,
+            "simulated_errors": read.simulated_errors,
+            "fragment_start": read.fragment_start if read.fragment_start is not None else "",
+            "fragment_end": read.fragment_end if read.fragment_end is not None else "",
+        }
+        for read in stats.reads
+    ]
+    try:
+        with target.open("w", encoding="utf-8", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=fields)
+            writer.writeheader()
+            writer.writerows(rows)
+    except OSError as exc:
+        raise OutputError(f"Could not write FASTQ stats file: {exc}") from exc

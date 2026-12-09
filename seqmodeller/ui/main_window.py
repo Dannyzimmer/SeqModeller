@@ -48,7 +48,11 @@ from ..domain.serialization import (
     state_from_document,
     state_to_document,
 )
-from ..domain.validation import format_issues, has_errors, validate_experiment
+from ..domain.validation import (
+    format_issues,
+    has_errors,
+    validate_experiment,
+)
 from ..errors import ConfigFormatError, GenerationCancelled, OutputError, SeqModellerError
 from ..paths import app_data_dir, app_version, resource_path
 from ..services.exporter import ExportService
@@ -56,8 +60,8 @@ from ..services.files import atomic_write_json, read_json
 from ..services.run_service import RunService
 from ..services.session import RecentFile, SessionStore
 from .charts import InsightStrip
-from .dialogs import AboutDialog, ExportDialog
-from .editors import BatchEditor, GroupEditor, ReferenceEditor
+from .dialogs import AboutDialog, ConvertFastqDialog, ExportDialog
+from .editors import BatchEditor, FastqEditor, GroupEditor, ReferenceEditor
 from .help import GLOBAL_HELP
 from .results import ResultsPanel
 from .widgets import (
@@ -118,6 +122,56 @@ class RunWorker(QObject):
                 self.finished.emit(result)
 
 
+class ConvertWorker(QObject):
+    finished = pyqtSignal(str)
+    failed = pyqtSignal(str)
+    cancelled = pyqtSignal()
+
+    def __init__(
+        self,
+        cli,
+        input_path: Path,
+        output_path: Path,
+        settings: dict,
+        molecule: str,
+        r2_path: Path | None,
+        seed: int | None,
+        cancel_event: threading.Event,
+    ) -> None:
+        super().__init__()
+        self._cli = cli
+        self._input_path = input_path
+        self._output_path = output_path
+        self._settings = settings
+        self._molecule = molecule
+        self._r2_path = r2_path
+        self._seed = seed
+        self._cancel_event = cancel_event
+
+    def run(self) -> None:
+        try:
+            self._cli.convert_fastq(
+                self._input_path,
+                self._output_path,
+                self._settings,
+                molecule=self._molecule,
+                r2_path=self._r2_path,
+                seed=self._seed,
+                cancel_event=self._cancel_event,
+            )
+        except GenerationCancelled:
+            self.cancelled.emit()
+        except SeqModellerError as exc:
+            self.failed.emit(str(exc))
+        except Exception as exc:  # defensive process boundary
+            self.failed.emit(str(exc))
+        else:
+            if self._cancel_event.is_set():
+                self.cancelled.emit()
+            else:
+                self.finished.emit(str(self._output_path))
+
+
 class MainWindow(QMainWindow):
     def __init__(
         self,
@@ -137,6 +191,9 @@ class MainWindow(QMainWindow):
         self._thread: QThread | None = None
         self._worker: RunWorker | None = None
         self._cancel_event: threading.Event | None = None
+        self._convert_running = False
+        self._convert_thread: QThread | None = None
+        self._convert_worker: ConvertWorker | None = None
         self._preview_seed = random.randrange(1, 2_000_000_000)
         self._revision = 0
         self._run_revision = 0
@@ -222,6 +279,10 @@ class MainWindow(QMainWindow):
         self.action_save_as.setToolTip("Save the current experiment JSON under a new path.")
         self.action_export = QAction("Export…", self)
         self.action_export.setShortcut(QKeySequence("Ctrl+Shift+E"))
+        self.action_convert_fastq = QAction("Convert FASTA to FASTQ…", self)
+        self.action_convert_fastq.setToolTip(
+            "Convert an existing FASTA file to single-end or paired-end FASTQ."
+        )
         self.action_validate = QAction("Validate", self)
         self.action_validate.setShortcut(QKeySequence("Ctrl+Shift+V"))
         self.action_generate = QAction("Generate", self)
@@ -254,6 +315,7 @@ class MainWindow(QMainWindow):
         self.action_save.triggered.connect(self._save_config)
         self.action_save_as.triggered.connect(lambda: self._save_config(force_dialog=True))
         self.action_export.triggered.connect(self._export)
+        self.action_convert_fastq.triggered.connect(self._convert_fastq)
         self.action_validate.triggered.connect(self._validate)
         self.action_generate.triggered.connect(self._generate)
         self.action_cancel.triggered.connect(self._cancel_run)
@@ -298,6 +360,10 @@ class MainWindow(QMainWindow):
         self.mode_badge.setToolTip("Experiment type")
         self.mode_badge.setMinimumWidth(86)
         toolbar.addWidget(self.mode_badge)
+        self.fastq_badge = StatusChip("No FASTQ")
+        self.fastq_badge.setToolTip("FASTQ sequencing output")
+        self.fastq_badge.setMinimumWidth(96)
+        toolbar.addWidget(self.fastq_badge)
         self.state_label = StatusChip("Ready")
         self.state_label.setMinimumWidth(130)
         toolbar.addWidget(self.state_label)
@@ -327,6 +393,7 @@ class MainWindow(QMainWindow):
         file_menu.addAction(self.action_save)
         file_menu.addAction(self.action_save_as)
         file_menu.addAction(self.action_export)
+        file_menu.addAction(self.action_convert_fastq)
         file_menu.addSeparator()
         self.recent_menu = file_menu.addMenu("Recent Configs")
         self.recent_menu.addAction("No recent configs").setEnabled(False)
@@ -449,6 +516,7 @@ class MainWindow(QMainWindow):
         self.batch_editor = BatchEditor()
         self.reference_editor = ReferenceEditor()
         self.group_editor = GroupEditor()
+        self.fastq_editor = FastqEditor()
         self.empty_editor = QLabel(
             "Select an item in the sidebar, or use Add to create one."
         )
@@ -458,6 +526,7 @@ class MainWindow(QMainWindow):
         self.editor_stack.addWidget(self.batch_editor)
         self.editor_stack.addWidget(self.reference_editor)
         self.editor_stack.addWidget(self.group_editor)
+        self.editor_stack.addWidget(self.fastq_editor)
         layout.addWidget(self.editor_stack, 1)
         self.molecule_combo.currentIndexChanged.connect(self._global_changed)
         self.id_padding.valueChanged.connect(self._global_changed)
@@ -470,6 +539,7 @@ class MainWindow(QMainWindow):
         self.reference_editor.changed.connect(self._on_editor_changed)
         self.reference_editor.catalog_requested.connect(self._catalog_reference)
         self.group_editor.changed.connect(self._on_editor_changed)
+        self.fastq_editor.changed.connect(self._on_fastq_changed)
 
     # ------------------------------------------------------------------
     # Draft and session
@@ -550,6 +620,9 @@ class MainWindow(QMainWindow):
         self.mode_badge.setText(
             "Alignment" if self.state.is_alignment else "Random"
         )
+        if not self.state.settings.molecule_info.nucleic and self.state.fastq.enabled:
+            self.state.fastq.enabled = False
+        self._update_fastq_badge()
         self.stale_banner.setText("")
         self.results.set_alignment_mode(self.state.is_alignment)
         if self.state.is_alignment and self.state.reference.source == "generate":
@@ -582,6 +655,7 @@ class MainWindow(QMainWindow):
                 ("batch", base_id, f"{base_id} · {batch.generate} seq")
                 for base_id, batch in self.state.batches.items()
             )
+        entries.append(("fastq", "", f"FASTQ · {self.state.fastq.summary}"))
         target_row = 0
         for row, (kind, key, label) in enumerate(entries):
             item = QListWidgetItem(label)
@@ -592,19 +666,25 @@ class MainWindow(QMainWindow):
         if entries:
             self.sidebar.setCurrentRow(target_row)
             self._current_sidebar = (entries[target_row][0], entries[target_row][1])
+            self.remove_button.setEnabled(
+                entries[target_row][0] not in ("reference", "fastq")
+            )
             self._load_selected_editor()
         else:
             self._current_sidebar = None
+            self.remove_button.setEnabled(False)
             self.editor_stack.setCurrentWidget(self.empty_editor)
         self.sidebar.blockSignals(False)
 
     def _sidebar_changed(self, current: QListWidgetItem | None, _previous=None) -> None:
         if current is None:
             self._current_sidebar = None
+            self.remove_button.setEnabled(False)
             self.editor_stack.setCurrentWidget(self.empty_editor)
             return
         kind, key = current.data(Qt.ItemDataRole.UserRole)
         self._current_sidebar = (kind, key)
+        self.remove_button.setEnabled(kind not in ("reference", "fastq"))
         self._load_selected_editor()
 
     def _load_selected_editor(self) -> None:
@@ -630,6 +710,9 @@ class MainWindow(QMainWindow):
                 return
             self.group_editor.set_group(group, molecule, self._contigs)
             self.editor_stack.setCurrentWidget(self.group_editor)
+        elif kind == "fastq":
+            self.fastq_editor.set_spec(self.state.fastq, molecule)
+            self.editor_stack.setCurrentWidget(self.fastq_editor)
 
     def _global_changed(self, *_args) -> None:
         old_molecule = self.state.settings.molecule
@@ -661,6 +744,12 @@ class MainWindow(QMainWindow):
         self.state.settings.auto_preview = self.auto_preview.isChecked()
         if molecule_changed:
             self._reset_compositions_for_molecule()
+            if not molecule.nucleic and self.state.fastq.enabled:
+                self.state.fastq.enabled = False
+                self._warn(
+                    "FASTQ output is only available for DNA or RNA. "
+                    "FASTQ has been disabled for the protein molecule."
+                )
             self.result = None
             self.last_seed_label.setText("")
             self.insight.clear("Molecule changed — generating preview…")
@@ -668,10 +757,20 @@ class MainWindow(QMainWindow):
             self.stale_banner.setText("Molecule changed — preview will update.")
             self._load_selected_editor()
             self._molecule_badge_update()
+            self._update_fastq_badge()
         self._mark_changed()
 
     def _molecule_badge_update(self) -> None:
         self.molecule_badge.setText(self.state.settings.molecule_info.label.upper())
+
+    def _update_fastq_badge(self) -> None:
+        spec = self.state.fastq
+        if not spec.enabled:
+            self.fastq_badge.setText("No FASTQ")
+        elif spec.paired_end:
+            self.fastq_badge.setText("FASTQ R1/R2")
+        else:
+            self.fastq_badge.setText("FASTQ R1")
 
     def _reset_compositions_for_molecule(self) -> None:
         molecule = self.state.settings.molecule_info
@@ -698,6 +797,11 @@ class MainWindow(QMainWindow):
             self._catalog_reference(reference_path)
         self._mark_changed()
 
+    def _on_fastq_changed(self) -> None:
+        self._update_sidebar_labels()
+        self._update_fastq_badge()
+        self._mark_changed()
+
     def _update_sidebar_labels(self) -> None:
         for index in range(self.sidebar.count()):
             item = self.sidebar.item(index)
@@ -713,6 +817,8 @@ class MainWindow(QMainWindow):
                 )
                 if group is not None:
                     item.setText(f"{key} · {group.count} seq")
+            elif kind == "fastq":
+                item.setText(f"FASTQ · {self.state.fastq.summary}")
 
     def _mark_changed(self) -> None:
         self._stale = True
@@ -749,6 +855,9 @@ class MainWindow(QMainWindow):
         self.action_cancel.setEnabled(self._running)
         self.generate_button.setEnabled(not self._running)
         self.validate_button.setEnabled(not self._running)
+        self.action_convert_fastq.setEnabled(
+            not self._running and not self._convert_running
+        )
         export_enabled = (
             self.result is not None
             and not self.result.sampled
@@ -814,6 +923,11 @@ class MainWindow(QMainWindow):
                 self.state.remove_group(key)
                 self._mark_changed()
                 self._refresh_sidebar()
+        elif kind == "fastq":
+            self._warn(
+                "FASTQ output cannot be removed. Disable it in the FASTQ editor "
+                "instead."
+            )
         else:
             self._warn("The reference cannot be removed from the experiment")
 
@@ -1059,6 +1173,76 @@ class MainWindow(QMainWindow):
                 )
         else:
             message.exec()
+
+    # ------------------------------------------------------------------
+    # FASTA to FASTQ conversion
+    # ------------------------------------------------------------------
+    def _convert_fastq(self) -> None:
+        if self._convert_running or self._running:
+            return
+        dialog = ConvertFastqDialog(self.session.last_directory, self)
+        if dialog.exec() != dialog.DialogCode.Accepted:
+            return
+        self._convert_running = True
+        self._update_actions()
+        self.progress_overlay.start("Converting FASTA to FASTQ")
+        self.progress_overlay.set_phase("Converting reads…")
+        self._cancel_event = threading.Event()
+        self._convert_thread = QThread(self)
+        self._convert_worker = ConvertWorker(
+            self.service.cli,
+            dialog.input_path(),
+            dialog.output_path(),
+            dialog.spec().to_config(),
+            dialog.molecule_key(),
+            dialog.r2_path(),
+            dialog.seed_value(),
+            self._cancel_event,
+        )
+        self._convert_worker.moveToThread(self._convert_thread)
+        self._convert_thread.started.connect(self._convert_worker.run)
+        self._convert_worker.finished.connect(self._on_convert_finished)
+        self._convert_worker.failed.connect(self._on_convert_failed)
+        self._convert_worker.cancelled.connect(self._on_convert_cancelled)
+        self._convert_worker.finished.connect(self._convert_thread.quit)
+        self._convert_worker.failed.connect(self._convert_thread.quit)
+        self._convert_worker.cancelled.connect(self._convert_thread.quit)
+        self._convert_thread.finished.connect(self._on_convert_thread_finished)
+        self._convert_thread.finished.connect(self._convert_worker.deleteLater)
+        self._convert_thread.finished.connect(self._convert_thread.deleteLater)
+        self._convert_thread.start()
+
+    def _on_convert_finished(self, path: str) -> None:
+        self.progress_overlay.finish()
+        self.statusBar().showMessage(f"FASTQ written to {path}")
+        message = QMessageBox(self)
+        message.setIcon(QMessageBox.Icon.Information)
+        message.setText("FASTQ conversion complete")
+        message.setInformativeText(path)
+        open_button = message.addButton(
+            "Open folder", QMessageBox.ButtonRole.ActionRole
+        )
+        message.addButton(QMessageBox.StandardButton.Ok)
+        message.exec()
+        if message.clickedButton() is open_button:
+            QDesktopServices.openUrl(
+                QUrl.fromLocalFile(str(Path(path).expanduser().parent))
+            )
+
+    def _on_convert_failed(self, message: str) -> None:
+        self.progress_overlay.finish()
+        self._show_error(message)
+
+    def _on_convert_cancelled(self) -> None:
+        self.progress_overlay.finish()
+        self.statusBar().showMessage("FASTQ conversion cancelled")
+
+    def _on_convert_thread_finished(self) -> None:
+        self._convert_running = False
+        self._convert_thread = None
+        self._convert_worker = None
+        self._cancel_event = None
+        self._update_actions()
 
     # ------------------------------------------------------------------
     # Config files

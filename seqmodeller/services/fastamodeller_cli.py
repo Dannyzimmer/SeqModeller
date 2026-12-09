@@ -36,6 +36,8 @@ class AlignmentRunOutcome:
     report_path: Path
     aligned_dir: Path
     genome_path: Path | None
+    fastq_r1_path: Path | None = None
+    fastq_r2_path: Path | None = None
     stderr: str = ""
 
 
@@ -131,22 +133,40 @@ class FastamodellerCli:
         ):
             seed = configured_seed
 
-        if request.config_path is not None and request.fasta_path is None and request.report_path is None:
+        if (
+            request.config_path is not None
+            and request.fasta_path is None
+            and request.report_path is None
+            and request.fastq_path is None
+        ):
             if seed is not None:
                 config["seed"] = seed
             atomic_write_json(request.config_path, config)
             return GenerationOutcome(seed=seed)
 
-        if not any((request.fasta_path, request.report_path, request.config_path)):
+        if not any(
+            (
+                request.fasta_path,
+                request.report_path,
+                request.config_path,
+                request.fastq_path,
+            )
+        ):
             raise ValueError("At least one output path is required")
 
         command = [*self._resolve_command(), "generate", "-"]
         if request.fasta_path is not None:
             command.extend(["-o", str(request.fasta_path)])
-        if request.report_path is not None and request.fasta_path is not None:
+        if request.report_path is not None and (
+            request.fasta_path is not None or request.fastq_path is not None
+        ):
             command.extend(["-r", str(request.report_path)])
         elif request.report_path is not None:
             command.append("--only-report")
+        if request.fastq_path is not None:
+            command.extend(["--fastq-out", str(request.fastq_path)])
+        if request.fastq_r2_path is not None:
+            command.extend(["--fastq-r2-out", str(request.fastq_r2_path)])
         if progress_callback is not None:
             command.append("--progress")
         if seed is not None:
@@ -211,6 +231,8 @@ class FastamodellerCli:
         workspace: Path,
         genome_input: Path | None = None,
         genome_output: Path | None = None,
+        fastq_r1_path: Path | None = None,
+        fastq_r2_path: Path | None = None,
         seed: int | None = None,
         cancel_event: threading.Event | None = None,
         progress_callback: ProgressCallback | None = None,
@@ -236,6 +258,10 @@ class FastamodellerCli:
             command.extend(["--genome-input", str(genome_input)])
         elif genome_output is not None:
             command.extend(["--genome-out", str(genome_output)])
+        if fastq_r1_path is not None:
+            command.extend(["--fastq-out", str(fastq_r1_path)])
+        if fastq_r2_path is not None:
+            command.extend(["--fastq-r2-out", str(fastq_r2_path)])
         if progress_callback is not None:
             command.append("--progress")
         if seed is not None:
@@ -251,13 +277,52 @@ class FastamodellerCli:
             report_path=report_path,
             aligned_dir=aligned_dir,
             genome_path=genome_output if genome_output is not None else None,
+            fastq_r1_path=fastq_r1_path,
+            fastq_r2_path=fastq_r2_path,
             stderr=outcome.stderr,
         )
+
+    def convert_fastq(
+        self,
+        input_path: Path,
+        output_path: Path,
+        settings: dict,
+        *,
+        molecule: str = "dna",
+        r2_path: Path | None = None,
+        seed: int | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> Path:
+        """Convert an existing FASTA to FASTQ using the ``fastq`` command."""
+        import tempfile
+
+        output_path = Path(output_path)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="seqmodeller-fastq-") as directory:
+            config_path = Path(directory) / "fastq.json"
+            atomic_write_json(config_path, {"fastq": settings})
+            command = [
+                *self._resolve_command(),
+                "fastq",
+                str(input_path),
+                "-o",
+                str(output_path),
+                "--fastq-config",
+                str(config_path),
+                "--molecule",
+                molecule,
+            ]
+            if r2_path is not None:
+                command.extend(["--r2-out", str(r2_path)])
+            if seed is not None:
+                command.extend(["-s", str(seed)])
+            self._run_generation(command, None, cancel_event, None)
+        return output_path
 
     def _run_generation(
         self,
         command: list[str],
-        config: dict,
+        config: dict | None,
         cancel_event: threading.Event | None,
         progress_callback: ProgressCallback | None = None,
     ) -> GenerationOutcome:
@@ -302,7 +367,8 @@ class FastamodellerCli:
         phase = ""
         try:
             if process.stdin is not None:
-                process.stdin.write(json.dumps(config))
+                if config is not None:
+                    process.stdin.write(json.dumps(config))
                 process.stdin.close()
             if process.stderr is not None:
                 for line in process.stderr:
@@ -358,12 +424,9 @@ class FastamodellerCli:
         if configured:
             return shlex.split(configured)
 
-        for executable in ("fastamodeller", "fastaModeller"):
-            found = shutil.which(executable)
-            if found:
-                self._command = [found]
-                return self._command
-
+        # Prefer the package available in the running environment.  This keeps
+        # the GUI and the CLI on the same build (including newer features such
+        # as FASTQ) instead of picking an unrelated global console script.
         try:
             has_package = util.find_spec("fastamodeller") is not None
         except (ImportError, ValueError):
@@ -376,9 +439,15 @@ class FastamodellerCli:
                 self._command = [sys.executable, "-m", "fastamodeller"]
             return self._command
 
+        for executable in ("fastamodeller", "fastaModeller"):
+            found = shutil.which(executable)
+            if found:
+                self._command = [found]
+                return self._command
+
         raise GeneratorUnavailable(
             "The fastamodeller command line tool was not found.\n"
-            "Install it with: pip install fastamodeller==1.3.0"
+            "Install it with: pip install 'fastamodeller>=1.4.0'"
         )
 
     @staticmethod

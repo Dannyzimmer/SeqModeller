@@ -78,6 +78,7 @@ def test_alignment_editor_and_sidebar(qapp, tmp_path, monkeypatch):
     assert [window.sidebar.item(i).text() for i in range(window.sidebar.count())] == [
         "Reference",
         "G1 · 5 seq",
+        "FASTQ · off",
     ]
     window.sidebar.setCurrentRow(1)
     assert window.editor_stack.currentWidget() is window.group_editor
@@ -188,5 +189,51 @@ def test_reference_fasta_row_is_hidden_when_generating(qapp, tmp_path, monkeypat
     assert editor.path_container.isHidden()
     editor.source.setCurrentIndex(editor.source.findData("fasta"))
     assert not editor.path_container.isHidden()
+    window.state.dirty = False
+    window.close()
+
+
+def test_fastq_editor_toggles_state(qapp, tmp_path, monkeypatch):
+    _patch_questions(monkeypatch)
+    window = MainWindow(FakeService(), SessionStore(tmp_path / "session.json"), draft_path=tmp_path / "draft.json")
+    window.auto_preview.setChecked(False)
+    labels = [window.sidebar.item(i).text() for i in range(window.sidebar.count())]
+    row = labels.index("FASTQ · off")
+    window.sidebar.setCurrentRow(row)
+    assert window.editor_stack.currentWidget() is window.fastq_editor
+    window.fastq_editor.enable.setChecked(True)
+    assert window.state.fastq.enabled
+    assert window.fastq_badge.text() == "FASTQ R1"
+    window.fastq_editor.layout_combo.setCurrentIndex(
+        window.fastq_editor.layout_combo.findData("paired")
+    )
+    assert window.state.fastq.paired_end
+    assert not window.fastq_editor.paired_container.isHidden()
+    assert window.fastq_badge.text() == "FASTQ R1/R2"
+    window.molecule_combo.setCurrentIndex(window.molecule_combo.findData("protein"))
+    assert not window.state.fastq.enabled
+    assert window.fastq_badge.text() == "No FASTQ"
+    window.state.dirty = False
+    window.close()
+
+
+def test_reads_tab_is_visible_with_fastq_stats(qapp, tmp_path, monkeypatch):
+    _patch_questions(monkeypatch)
+    from seqmodeller.domain.results import FastqStats, RunResult
+
+    window = MainWindow(FakeService(), SessionStore(tmp_path / "session.json"), draft_path=tmp_path / "draft.json")
+    window.auto_preview.setChecked(False)
+    result = RunResult(
+        seed=1,
+        mode="random",
+        molecule="dna",
+        sampled=False,
+        workspace=tmp_path,
+        fastq_stats=FastqStats(read_count=2, read_count_r1=2, mean_quality=30.0),
+    )
+    window.results.set_result(result)
+    assert window.results.isTabVisible(window.results.reads_index)
+    window.results.clear()
+    assert not window.results.isTabVisible(window.results.reads_index)
     window.state.dirty = False
     window.close()

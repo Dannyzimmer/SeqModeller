@@ -290,8 +290,16 @@ class InsightStrip(QWidget):
         self.lengths = InsightCard("Lengths", MiniHistogram())
         self.quality = InsightCard("Quality", MiniBars())
         self.groups = InsightCard("Groups", MiniBars())
-        for card in (self.composition, self.lengths, self.quality, self.groups):
+        self.reads = InsightCard("Reads", MiniBars())
+        for card in (
+            self.composition,
+            self.lengths,
+            self.quality,
+            self.groups,
+            self.reads,
+        ):
             layout.addWidget(card, 1)
+        self.reads.setVisible(False)
         self.setFixedHeight(126)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.setAccessibleName("Generation insight")
@@ -306,14 +314,18 @@ class InsightStrip(QWidget):
     def clear(self, message: str = "No data") -> None:
         self.quality.title.setText("Quality")
         self.groups.title.setText("Groups")
+        self.reads.title.setText("Reads")
+        self.reads.setVisible(False)
         self.composition.value.setText("—")
         self.lengths.value.setText("—")
         self.quality.value.setText("—")
         self.groups.value.setText("—")
+        self.reads.value.setText("—")
         self.composition.chart.set_composition({})
         self.lengths.chart.set_values([])
         self.quality.chart.set_data([])
         self.groups.chart.set_data([])
+        self.reads.chart.set_data([])
         self.setAccessibleDescription(message)
 
     def set_result(self, result: RunResult) -> None:
@@ -365,6 +377,22 @@ class InsightStrip(QWidget):
             self.groups.value.setText(f"{len(counts)} batch" + ("es" if len(counts) != 1 else ""))
             self.groups.chart.set_data(counts)
 
+        stats = result.fastq_stats
+        if stats is not None:
+            self.reads.setVisible(True)
+            self.reads.title.setText("Reads")
+            self.reads.value.setText(f"{stats.read_count:,} reads")
+            reads_data = [
+                ("R1", float(stats.read_count_r1), DATA_COLORS["observed"])
+            ]
+            if stats.paired:
+                reads_data.append(
+                    ("R2", float(stats.read_count_r2), DATA_COLORS["accent"])
+                )
+            self.reads.chart.set_data(reads_data)
+        else:
+            self.reads.setVisible(False)
+
 
 class ValueHistogram(QWidget):
     """Histogram for continuous values in a 0..1 or data-derived range."""
@@ -372,6 +400,7 @@ class ValueHistogram(QWidget):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self._values: list[float] = []
+        self._counts: dict[float, int] = {}
         self._minimum: float | None = None
         self._maximum: float | None = None
         self._color = DATA_COLORS["observed"]
@@ -387,6 +416,7 @@ class ValueHistogram(QWidget):
         color: QColor | None = None,
     ) -> None:
         self._values = list(values)
+        self._counts = {}
         self._minimum = minimum
         self._maximum = maximum
         if color is not None:
@@ -399,24 +429,55 @@ class ValueHistogram(QWidget):
             self.setAccessibleDescription("No data")
         self.update()
 
+    def set_counts(
+        self,
+        counts: dict[float, int],
+        *,
+        minimum: float | None = None,
+        maximum: float | None = None,
+        color: QColor | None = None,
+    ) -> None:
+        """Set a weighted histogram without expanding every sample."""
+        self._values = []
+        self._counts = {float(key): int(value) for key, value in counts.items()}
+        self._minimum = minimum
+        self._maximum = maximum
+        if color is not None:
+            self._color = color
+        total = sum(self._counts.values())
+        if total:
+            keys = list(self._counts)
+            self.setAccessibleDescription(
+                f"{total} values; min {min(keys):.3f}, max {max(keys):.3f}"
+            )
+        else:
+            self.setAccessibleDescription("No data")
+        self.update()
+
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         rect = QRectF(self.rect()).adjusted(6, 6, -6, -6)
-        if not self._values:
+        if not self._values and not self._counts:
             painter.setPen(self.palette().placeholderText().color())
             painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, "No data")
             return
-        minimum = self._minimum if self._minimum is not None else min(self._values)
-        maximum = self._maximum if self._maximum is not None else max(self._values)
+        if self._counts:
+            keys = self._counts
+            minimum = self._minimum if self._minimum is not None else min(keys)
+            maximum = self._maximum if self._maximum is not None else max(keys)
+        else:
+            keys = {value: 1 for value in self._values}
+            minimum = self._minimum if self._minimum is not None else min(self._values)
+            maximum = self._maximum if self._maximum is not None else max(self._values)
         if maximum <= minimum:
             maximum = minimum + 1.0
         bins = 20
         counts = [0] * bins
-        for value in self._values:
+        for value, weight in keys.items():
             ratio = (value - minimum) / (maximum - minimum)
             index = min(bins - 1, max(0, int(ratio * bins)))
-            counts[index] += 1
+            counts[index] += weight
         max_count = max(counts) or 1
         width = rect.width() / bins
         painter.setPen(Qt.PenStyle.NoPen)

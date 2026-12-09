@@ -1,12 +1,21 @@
 from __future__ import annotations
 
+import sys
+
+from seqmodeller.domain.fastq import FastqSpec
 from seqmodeller.domain.models import MODE_ALIGNMENT, AppState
 from seqmodeller.services.analytics import load_aligned_fasta
 from seqmodeller.services.exporter import ExportOptions, ExportService
 from seqmodeller.services.fastamodeller_cli import FastamodellerCli
+from seqmodeller.services.fastq_analytics import analyze_fastq
 from seqmodeller.services.report_parser import parse_report
 from seqmodeller.services.run_service import RunService
 from seqmodeller.services.workspace import WorkspaceManager
+
+
+def fastq_cli() -> FastamodellerCli:
+    """Use the local module so the FASTQ CLI options are available in tests."""
+    return FastamodellerCli(command=[sys.executable, "-m", "fastamodeller"])
 
 
 def make_random_state() -> AppState:
@@ -155,3 +164,80 @@ def test_run_service_reports_progress(tmp_path):
     assert "preparing_reference" in phases
     assert "generating_queries" in phases
     assert alignment_events[-1][0] == alignment_events[-1][1] == 2
+
+
+def test_fastq_random_run_and_export(tmp_path):
+    service = RunService(fastq_cli(), WorkspaceManager(tmp_path / "cache"))
+    state = make_random_state()
+    state.batches["TEST"].min_len = 60
+    state.batches["TEST"].max_len = 60
+    state.fastq = FastqSpec(
+        enabled=True,
+        read_length=25,
+        quality_mode="constant",
+        quality_value=30,
+    )
+    result = service.run(state, sampled=False)
+    assert result.has_fastq
+    assert result.fastq_r1_path is not None and result.fastq_r1_path.exists()
+    assert result.fastq_r2_path is None
+    stats = result.fastq_stats
+    assert stats is not None
+    assert stats.read_count_r1 > 0
+    assert stats.read_count_r2 == 0
+    assert stats.mean_quality == 30.0
+
+    destination = tmp_path / "fastq_export"
+    written = ExportService().export(
+        result,
+        state,
+        ExportOptions(destination=destination, prefix="reads"),
+    )
+    assert (destination / "reads_R1.fastq").exists()
+    assert not (destination / "reads_R2.fastq").exists()
+    assert written
+
+
+def test_fastq_alignment_paired_run(tmp_path):
+    service = RunService(fastq_cli(), WorkspaceManager(tmp_path / "cache"))
+    state = make_alignment_state()
+    state.fastq = FastqSpec(
+        enabled=True,
+        paired_end=True,
+        read_length=20,
+        insert_min=40,
+        insert_max=80,
+        insert_mean=60.0,
+        quality_mode="uniform",
+        quality_min=20,
+        quality_max=40,
+    )
+    result = service.run(state, sampled=False)
+    assert result.has_fastq
+    assert result.fastq_r1_path is not None and result.fastq_r2_path is not None
+    assert result.fastq_r2_path.exists()
+    stats = result.fastq_stats
+    assert stats is not None
+    assert stats.paired
+    assert stats.read_count_r1 > 0
+    assert stats.read_count_r2 == stats.read_count_r1
+    assert stats.insert_sizes
+    assert all(read.group == "G1" for read in stats.reads if read.group)
+
+
+def test_fastq_conversion_from_fasta(tmp_path):
+    cli = fastq_cli()
+    source = tmp_path / "input.fasta"
+    source.write_text(">SEQ1\nACGTACGTACGT\n", encoding="utf-8")
+    output = tmp_path / "converted.fastq"
+    cli.convert_fastq(
+        source,
+        output,
+        {"read_length": 4, "quality": {"mode": "constant", "value": 30}},
+        molecule="dna",
+        seed=1,
+    )
+    assert output.exists()
+    stats = analyze_fastq(output)
+    assert stats.read_count == 3
+    assert stats.length_counts == {4: 3}

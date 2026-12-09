@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from .fastq import FastqSpec
 from .molecules import DEFAULT_MOLECULE, Molecule, get_molecule
 
 MODE_RANDOM = "random"
@@ -164,6 +165,7 @@ class AppState:
     batches: dict[str, SequenceBatch] = field(default_factory=dict)
     reference: ReferenceSpec = field(default_factory=ReferenceSpec)
     groups: list[AlignmentGroup] = field(default_factory=list)
+    fastq: FastqSpec = field(default_factory=FastqSpec)
     output: OutputPaths = field(default_factory=OutputPaths)
     current_config_path: str | None = None
     dirty: bool = False
@@ -242,6 +244,7 @@ class AppState:
         self.batches = other.batches
         self.reference = other.reference
         self.groups = other.groups
+        self.fastq = other.fastq
         self.output = other.output
         self.current_config_path = other.current_config_path
         self.dirty = other.dirty

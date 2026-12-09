@@ -68,13 +68,14 @@ seqmodeller
 3. The app runs a **sampled live preview** automatically. The preview is marked
    with a `Preview` badge and is not exportable.
 4. Press **Generate** (`Ctrl/Cmd+Enter`) for a full run.
-5. Explore **Overview**, **Analysis**, **Sequences** and, for alignments,
-   **Alignments**.
+5. Explore **Overview**, **Analysis**, **Sequences**, **Reads** (when FASTQ is
+   enabled) and, for alignments, **Alignments**.
 6. Edit again. Results are marked **out of date** until the next generation.
 7. Press **Export…** to write the final artifacts.
 
 Changing the molecule resets every composition to a uniform distribution over
 the new alphabet, so RNA and protein experiments start with the correct symbols.
+FASTQ output is only available for DNA and RNA; switching to protein disables it.
 Every generation parameter has an English tooltip and an information button.
 Hovering either one for half a second shows a wrapped hint with a title and the
 full description, without opening a dialog. Native tooltips are suppressed while
@@ -178,6 +179,45 @@ A group can use a specific locus instead of a random region:
 The app can inspect an existing FASTA and list its contigs through
 `fastamodeller catalog`.
 
+## FASTQ sequencing
+
+FASTQ is an optional sequencing layer that works with both experiment types. It
+does not replace the sequence model: the generated sequences, or the alignment
+query sequences, are converted into reads. FASTQ is available for DNA and RNA
+only.
+
+Select the **FASTQ** entry in the sidebar to configure it:
+
+- **Single-end** or **paired-end** layout.
+- Fixed **read length**; in single-end mode, disable the split option to write
+  each whole sequence as one read.
+- **Pairs per sequence** and **insert size** range for paired-end data.
+- Quality model: `constant`, `profile`, `uniform` or `normal`.
+- `phred+33` or `phred+64` encoding; the quality ranges follow the encoding.
+- Optional quality-driven **simulated errors**, which affect only FASTQ reads.
+- Optional gzip compression (`.gz`).
+
+The exported configuration uses the fastamodeller `fastq` block:
+
+```json
+"fastq": {
+    "quality": {"mode": "normal", "mean": 35, "sd": 3, "min": 20, "max": 40},
+    "read_length": 150,
+    "paired_end": true,
+    "insert_size": {"min": 200, "max": 400, "mean": 300},
+    "pairs_per_sequence": 1,
+    "simulate_errors": false,
+    "encoding": "phred+33"
+}
+```
+
+Reads are generated inside the same run as the sequences, so the progress card
+and cancellation keep working. A run with FASTQ enabled adds a **Reads** tab with
+a filterable read table, the sequence, ASCII quality string and Phred scores of
+the selected read, plus quality, read-length and insert-size charts. Existing
+FASTA files can be converted independently with
+**File → Convert FASTA to FASTQ…**.
+
 ## Alignments tab
 
 For alignment experiments, the app writes one gapped FASTA per group and shows
@@ -218,17 +258,22 @@ strip:
   observed identity per group and a group-level statistics table.
 - Protein experiments: the same length and batch diagnostics, with every
   amino acid using its own color.
+- FASTQ runs: an additional **FASTQ reads** block with read-quality, read-length
+  and insert-size distributions.
 
-Charts are aggregate views; the per-sequence table and the **Sequences** tab
-remain available for inspection.
+Charts are aggregate views; the per-sequence table, the **Sequences** tab and
+the **Reads** tab remain available for inspection.
 
 ## Export
 
 The export sheet writes only what you select:
 
-- Random: sequence FASTA, report and configuration JSON.
+- Random: sequence FASTA, report, configuration JSON and FASTQ reads.
 - Alignment: query FASTA, reference FASTA, report, aligned FASTA per group,
-  configuration JSON and optional stats CSV.
+  configuration JSON, FASTQ reads and optional stats CSV.
+- FASTQ exports use `<prefix>_R1.fastq[.gz]` and, for paired-end runs,
+  `<prefix>_R2.fastq[.gz]`. An optional `<prefix>_fastq_stats.csv` lists the
+  sampled reads and their quality summary.
 
 The configuration always includes the resolved seed. Files are written with
 atomic writes where applicable.
@@ -254,6 +299,7 @@ seqmodeller/
   app.py                      # QApplication and internal CLI launcher
   domain/
     models.py                 # AppState, batches, references, groups
+    fastq.py                  # optional FASTQ sequencing settings
     molecules.py              # DNA/RNA/protein alphabets
     serialization.py          # random/alignment schemas and drafts
     validation.py             # pure validation rules
@@ -263,6 +309,7 @@ seqmodeller/
     run_service.py            # run orchestration
     workspace.py              # temporary runs and reference cache
     report_parser.py          # random and alignment report parsers
+    fastq_analytics.py        # streaming FASTQ indexing and read statistics
     analytics.py              # streaming FASTA indexing and summaries
     exporter.py               # export artifacts
     session.py                # recent configs and last directory

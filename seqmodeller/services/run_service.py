@@ -12,9 +12,21 @@ from ..domain.results import RunResult
 from ..domain.serialization import state_to_alignment_config, state_to_config
 from .analytics import index_fasta
 from .fastamodeller_cli import FastamodellerCli, ProgressCallback
+from .fastq_analytics import analyze_fastq
 from .generator import GenerationRequest
 from .report_parser import parse_alignment_report, parse_random_report
 from .workspace import WorkspaceManager
+
+
+def _fastq_paths(
+    state: AppState, run_dir: Path, stem: str
+) -> tuple[Path | None, Path | None]:
+    if not state.fastq.enabled:
+        return None, None
+    suffix = ".fastq.gz" if state.fastq.compressed else ".fastq"
+    r1 = run_dir / f"{stem}_R1{suffix}"
+    r2 = run_dir / f"{stem}_R2{suffix}" if state.fastq.paired_end else None
+    return r1, r2
 
 
 def _sampled_random_config(config: dict, limit: int = 20) -> dict:
@@ -98,6 +110,7 @@ class RunService:
         fasta_path = run_dir / "sequences.fasta"
         report_path = run_dir / "report.txt"
         config_path = run_dir / "config.json"
+        fastq_r1_path, fastq_r2_path = _fastq_paths(state, run_dir, "reads")
         outcome = self.cli.generate(
             GenerationRequest(
                 config=config,
@@ -105,6 +118,8 @@ class RunService:
                 report_path=report_path,
                 config_path=config_path,
                 seed=seed,
+                fastq_path=fastq_r1_path,
+                fastq_r2_path=fastq_r2_path,
             ),
             cancel_event=cancel_event,
             progress_callback=progress_callback,
@@ -116,6 +131,13 @@ class RunService:
                 if sequence.identifier.startswith(batch.base_id):
                     sequence.group = batch.base_id
                     break
+        fastq_stats = None
+        if fastq_r1_path is not None and fastq_r1_path.exists():
+            fastq_stats = analyze_fastq(
+                fastq_r1_path,
+                fastq_r2_path,
+                encoding=state.fastq.encoding,
+            )
         return RunResult(
             seed=outcome.seed or 0,
             mode=state.mode,
@@ -128,6 +150,10 @@ class RunService:
             random_report=report,
             sequences=sequences,
             summary=summary,
+            fastq_r1_path=fastq_r1_path,
+            fastq_r2_path=fastq_r2_path,
+            fastq=state.fastq.copy() if state.fastq.enabled else None,
+            fastq_stats=fastq_stats,
         )
 
     def _run_alignment(
@@ -155,11 +181,14 @@ class RunService:
             else:
                 genome_output = cache_path
 
+        fastq_r1_path, fastq_r2_path = _fastq_paths(state, run_dir, "queries")
         outcome = self.cli.generate_alignments(
             config,
             workspace=run_dir,
             genome_input=genome_input,
             genome_output=genome_output,
+            fastq_r1_path=fastq_r1_path,
+            fastq_r2_path=fastq_r2_path,
             seed=seed,
             cancel_event=cancel_event,
             progress_callback=progress_callback,
@@ -171,6 +200,13 @@ class RunService:
                 group_id = _first_group(path)
                 if group_id:
                     aligned_files[group_id] = path
+        fastq_stats = None
+        if outcome.fastq_r1_path is not None and outcome.fastq_r1_path.exists():
+            fastq_stats = analyze_fastq(
+                outcome.fastq_r1_path,
+                outcome.fastq_r2_path,
+                encoding=state.fastq.encoding,
+            )
         return RunResult(
             seed=outcome.seed or 0,
             mode=state.mode,
@@ -185,6 +221,10 @@ class RunService:
             alignment_report=parse_alignment_report(outcome.report_path),
             sequences=sequences,
             summary=summary,
+            fastq_r1_path=outcome.fastq_r1_path,
+            fastq_r2_path=outcome.fastq_r2_path,
+            fastq=state.fastq.copy() if state.fastq.enabled else None,
+            fastq_stats=fastq_stats,
         )
 
 

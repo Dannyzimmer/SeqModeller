@@ -112,6 +112,66 @@ ALIGNMENT_HELP = {
     "gap_mean": "Mean length of each gap run. It must be between the minimum and maximum.",
 }
 
+FASTQ_HELP = {
+    "enabled": (
+        "Enable FASTQ sequencing output. FASTQ is an optional layer that converts "
+        "the generated sequences, or the alignment query sequences, into reads. "
+        "It is available for DNA and RNA only."
+    ),
+    "layout": (
+        "Single-end writes one read (or several fixed-length reads) per sequence. "
+        "Paired-end samples an insert fragment and writes an R1 read plus the "
+        "reverse-complement R2 read."
+    ),
+    "read_length": (
+        "Length of each read. When disabled in single-end mode, the whole sequence "
+        "is written as a single read. Paired-end mode requires a read length."
+    ),
+    "split": (
+        "Split each source sequence into fixed-length reads. Disable it to write the "
+        "entire sequence as one read."
+    ),
+    "pairs": "Number of read pairs generated from each source sequence.",
+    "insert_min": "Minimum insert fragment length used for paired-end sampling.",
+    "insert_max": "Maximum insert fragment length used for paired-end sampling.",
+    "insert_mean": (
+        "Mean insert fragment length. It must be between the minimum and the maximum "
+        "and cannot be lower than the read length."
+    ),
+    "quality": (
+        "Quality-score model assigned to every read. Constant uses a fixed score, "
+        "profile repeats a per-position profile, uniform samples a range and normal "
+        "samples a truncated normal distribution."
+    ),
+    "quality_mode": "Choose how Phred quality scores are produced for each read.",
+    "quality_value": "Fixed Phred score used by the constant model.",
+    "quality_scores": (
+        "Comma or space separated Phred scores. The profile is repeated and its last "
+        "value is extended to the read length."
+    ),
+    "quality_min": "Lower bound for sampled Phred scores.",
+    "quality_max": "Upper bound for sampled Phred scores.",
+    "quality_mean": "Mean Phred score for the normal model.",
+    "quality_sd": "Standard deviation of the normal quality model.",
+    "encoding": (
+        "Phred encoding used to convert scores into ASCII quality characters. "
+        "phred+33 supports scores up to 93 and phred+64 up to 62."
+    ),
+    "simulate_errors": (
+        "Inject substitutions into FASTQ reads with probability derived from each "
+        "base quality. FASTA, genome and aligned outputs remain error-free."
+    ),
+    "compressed": "Write the FASTQ files with gzip compression (.gz).",
+}
+
+CONVERT_HELP = {
+    "input": "Existing FASTA file whose records will be converted to FASTQ reads.",
+    "molecule": "Alphabet of the input FASTA. Only DNA and RNA are supported.",
+    "output": "Destination for the single-end reads or the paired-end R1 reads.",
+    "output_r2": "Destination for the paired-end R2 reads. Required for paired-end.",
+    "seed": "Optional seed for reproducible quality scores and error simulation.",
+}
+
 VIEWER_HELP = {
     "group": "Select the alignment group to display. Each group is an independent gapped FASTA file.",
     "column_width": (
@@ -134,4 +194,22 @@ EXPORT_HELP = {
     "aligned": "Write one gapped FASTA per alignment group.",
     "reference": "Copy the reference genome or proteome FASTA next to the exported files.",
     "stats": "Write a CSV with one row per generated sequence.",
+    "fastq": "Export the generated single-end or paired-end FASTQ reads.",
+}
+
+
+READS_HELP = {
+    "table": (
+        "Generated FASTQ reads. For large runs only a sample of the reads is listed, "
+        "while the charts summarize every read in the file."
+    ),
+    "filter": "Restrict the table to R1 or R2 reads and to a specific alignment group.",
+    "detail": (
+        "Full sequence, ASCII quality string and Phred scores of the selected read. "
+        "Paired-end records also show the fragment coordinates."
+    ),
+    "copy": "Copy the selected FASTQ record to the clipboard.",
+    "quality_chart": "Distribution of Phred quality scores across all reads.",
+    "length_chart": "Distribution of read lengths.",
+    "insert_chart": "Distribution of insert fragment lengths for paired-end reads.",
 }

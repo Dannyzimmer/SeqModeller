@@ -9,6 +9,7 @@ from PyQt6.QtWidgets import (
     QComboBox,
     QFrame,
     QGridLayout,
+    QGroupBox,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -27,7 +28,13 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from ..domain.results import AlignmentSequenceStats, RunResult
+from ..domain.fastq import quality_max
+from ..domain.results import (
+    AlignmentSequenceStats,
+    FastqReadInfo,
+    FastqStats,
+    RunResult,
+)
 from ..services.analytics import load_aligned_fasta, read_sequence
 from .charts import (
     DATA_COLORS,
@@ -38,7 +45,7 @@ from .charts import (
     ValueHistogram,
     sequence_cell_colors,
 )
-from .help import VIEWER_HELP
+from .help import READS_HELP, VIEWER_HELP
 from .widgets import InfoButton
 
 _INVALID_INDEX = QModelIndex()
@@ -163,6 +170,20 @@ class ChartsStatsView(QWidget):
         self.table.horizontalHeader().setStretchLastSection(True)
         layout.addWidget(self.table, 1)
 
+        self.fastq_box = QGroupBox("FASTQ reads")
+        fastq_grid = QGridLayout(self.fastq_box)
+        self.fastq_quality = ValueHistogram()
+        self.fastq_length = ValueHistogram()
+        self.fastq_insert = ValueHistogram()
+        fastq_grid.addWidget(QLabel("Read quality"), 0, 0)
+        fastq_grid.addWidget(self.fastq_quality, 1, 0)
+        fastq_grid.addWidget(QLabel("Read length"), 0, 1)
+        fastq_grid.addWidget(self.fastq_length, 1, 1)
+        fastq_grid.addWidget(QLabel("Insert size"), 0, 2)
+        fastq_grid.addWidget(self.fastq_insert, 1, 2)
+        self.fastq_box.setVisible(False)
+        layout.addWidget(self.fastq_box)
+
     @staticmethod
     def _chart_box(title, chart) -> QVBoxLayout:
         box = QVBoxLayout()
@@ -182,6 +203,10 @@ class ChartsStatsView(QWidget):
         self.comparison_title.setText("Comparison")
         self.paired.set_data([])
         self.bars.set_data([])
+        self.fastq_box.setVisible(False)
+        self.fastq_quality.set_values([])
+        self.fastq_length.set_values([])
+        self.fastq_insert.set_values([])
         self.table.setRowCount(0)
         self.table.setColumnCount(0)
 
@@ -292,6 +317,23 @@ class ChartsStatsView(QWidget):
                 ]
                 for column, value in enumerate(values):
                     self.table.setItem(row, column, QTableWidgetItem(value))
+
+        stats = result.fastq_stats
+        if stats is not None:
+            self.fastq_box.setVisible(True)
+            self.fastq_quality.set_counts(
+                stats.quality_counts, minimum=0, maximum=quality_max(stats.encoding)
+            )
+            self.fastq_length.set_counts(stats.length_counts)
+            if stats.insert_sizes:
+                insert_counts: dict[float, int] = {}
+                for size in stats.insert_sizes:
+                    insert_counts[size] = insert_counts.get(size, 0) + 1
+                self.fastq_insert.set_counts(insert_counts)
+            else:
+                self.fastq_insert.set_values([])
+        else:
+            self.fastq_box.setVisible(False)
 
 
 class SequenceTableModel(QAbstractTableModel):
@@ -850,23 +892,248 @@ class AlignmentView(QWidget):
         QGuiApplication.clipboard().setText(path.read_text(encoding="utf-8"))
 
 
+class ReadTableModel(QAbstractTableModel):
+    HEADERS = ["ID", "Read", "Length", "Mean Q", "Min Q", "Errors", "Pair", "Group"]
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._reads: list[FastqReadInfo] = []
+
+    def set_reads(self, reads: list[FastqReadInfo]) -> None:
+        self.beginResetModel()
+        self._reads = reads
+        self.endResetModel()
+
+    def read_at(self, row: int) -> FastqReadInfo | None:
+        if 0 <= row < len(self._reads):
+            return self._reads[row]
+        return None
+
+    def rowCount(self, parent: QModelIndex = _INVALID_INDEX) -> int:
+        return 0 if parent.isValid() else len(self._reads)
+
+    def columnCount(self, parent: QModelIndex = _INVALID_INDEX) -> int:
+        return 0 if parent.isValid() else len(self.HEADERS)
+
+    def headerData(
+        self,
+        section: int,
+        orientation: Qt.Orientation,
+        role: int = Qt.ItemDataRole.DisplayRole,
+    ):
+        if role == Qt.ItemDataRole.DisplayRole and orientation == Qt.Orientation.Horizontal:
+            return self.HEADERS[section]
+        return None
+
+    def data(self, index: QModelIndex, role: int = Qt.ItemDataRole.DisplayRole):
+        if not index.isValid() or not 0 <= index.row() < len(self._reads):
+            return None
+        read = self._reads[index.row()]
+        if role == Qt.ItemDataRole.DisplayRole:
+            return [
+                read.identifier,
+                f"R{read.read_number}",
+                str(len(read.sequence)),
+                f"{read.mean_quality:.1f}",
+                str(read.min_quality),
+                "yes" if read.simulated_errors else "—",
+                str(read.pair_index) if read.pair_index else "—",
+                read.group or "—",
+            ][index.column()]
+        if role == Qt.ItemDataRole.TextAlignmentRole and index.column() in (2, 3, 4):
+            return Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        return None
+
+
+class ReadsView(QWidget):
+    """FASTQ read inspector with quality charts."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._stats: FastqStats | None = None
+        layout = QVBoxLayout(self)
+        filters = QHBoxLayout()
+        filters.addWidget(QLabel("Reads"))
+        self.type_combo = QComboBox()
+        self.type_combo.addItem("All reads", 0)
+        self.type_combo.addItem("R1 only", 1)
+        self.type_combo.addItem("R2 only", 2)
+        self.type_combo.setToolTip(READS_HELP["filter"])
+        self.type_combo.currentIndexChanged.connect(self._apply_filter)
+        filters.addWidget(self.type_combo)
+        filters.addWidget(QLabel("Group"))
+        self.group_combo = QComboBox()
+        self.group_combo.setToolTip(READS_HELP["filter"])
+        self.group_combo.currentIndexChanged.connect(self._apply_filter)
+        filters.addWidget(self.group_combo)
+        filters.addWidget(InfoButton("Read filters", READS_HELP["filter"], self))
+        filters.addStretch(1)
+        layout.addLayout(filters)
+
+        charts = QGridLayout()
+        self.quality_chart = ValueHistogram()
+        self.length_chart = ValueHistogram()
+        self.insert_chart = ValueHistogram()
+        charts.addLayout(self._chart_box("Read quality", self.quality_chart, READS_HELP["quality_chart"]), 0, 0)
+        charts.addLayout(self._chart_box("Read length", self.length_chart, READS_HELP["length_chart"]), 0, 1)
+        charts.addLayout(self._chart_box("Insert size", self.insert_chart, READS_HELP["insert_chart"]), 0, 2)
+        layout.addLayout(charts)
+
+        self.model = ReadTableModel()
+        self.table = QTableView()
+        self.table.setModel(self.model)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.verticalHeader().setVisible(False)
+        self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.setToolTip(READS_HELP["table"])
+        self.table.selectionModel().selectionChanged.connect(self._show_selected)
+        layout.addWidget(self.table, 2)
+
+        bottom = QHBoxLayout()
+        self.detail = QPlainTextEdit()
+        self.detail.setReadOnly(True)
+        font = QFont("Monospace")
+        font.setStyleHint(QFont.StyleHint.Monospace)
+        font.setPointSizeF(9.5)
+        self.detail.setFont(font)
+        self.detail.setPlaceholderText("Select a read to inspect it.")
+        self.detail.setToolTip(READS_HELP["detail"])
+        bottom.addWidget(self.detail, 1)
+        side = QVBoxLayout()
+        self.copy_button = QPushButton("Copy FASTQ record")
+        self.copy_button.setToolTip(READS_HELP["copy"])
+        self.copy_button.clicked.connect(self._copy_current)
+        side.addWidget(self.copy_button)
+        side.addStretch(1)
+        bottom.addLayout(side)
+        layout.addLayout(bottom, 1)
+        self._read_at_row: dict[int, FastqReadInfo] = {}
+
+    @staticmethod
+    def _chart_box(title: str, chart: ValueHistogram, help_text: str) -> QVBoxLayout:
+        box = QVBoxLayout()
+        title_row = QHBoxLayout()
+        title_row.addWidget(QLabel(title))
+        title_row.addWidget(InfoButton(title, help_text, chart))
+        title_row.addStretch(1)
+        box.addLayout(title_row)
+        box.addWidget(chart, 1)
+        return box
+
+    def clear(self) -> None:
+        self._stats = None
+        self.model.set_reads([])
+        self.detail.clear()
+        self.group_combo.blockSignals(True)
+        self.group_combo.clear()
+        self.group_combo.addItem("All groups", "")
+        self.group_combo.blockSignals(False)
+        self.quality_chart.set_counts({})
+        self.length_chart.set_counts({})
+        self.insert_chart.set_counts({})
+
+    def set_result(self, result: RunResult) -> None:
+        stats = result.fastq_stats
+        if stats is None:
+            self.clear()
+            return
+        self._stats = stats
+        groups = sorted({read.group for read in stats.reads if read.group})
+        self.group_combo.blockSignals(True)
+        self.group_combo.clear()
+        self.group_combo.addItem("All groups", "")
+        for group in groups:
+            self.group_combo.addItem(group, group)
+        self.group_combo.blockSignals(False)
+        self.quality_chart.set_counts(
+            stats.quality_counts, minimum=0, maximum=quality_max(stats.encoding)
+        )
+        self.length_chart.set_counts(stats.length_counts)
+        if stats.insert_sizes:
+            insert_counts: dict[float, int] = {}
+            for size in stats.insert_sizes:
+                insert_counts[size] = insert_counts.get(size, 0) + 1
+            self.insert_chart.set_counts(insert_counts)
+        else:
+            self.insert_chart.set_values([])
+        self._apply_filter()
+
+    def _apply_filter(self, *_args) -> None:
+        if self._stats is None:
+            self.model.set_reads([])
+            return
+        read_filter = int(self.type_combo.currentData() or 0)
+        group_filter = self.group_combo.currentData() or ""
+        reads = [
+            read
+            for read in self._stats.reads
+            if (read_filter == 0 or read.read_number == read_filter)
+            and (not group_filter or read.group == group_filter)
+        ]
+        self.model.set_reads(reads)
+        self.detail.clear()
+        if reads:
+            self.table.selectRow(0)
+            self._show_selected()
+
+    def _show_selected(self, *_args) -> None:
+        rows = self.table.selectionModel().selectedRows()
+        if not rows:
+            return
+        read = self.model.read_at(rows[0].row())
+        if read is None:
+            return
+        scores = [ord(character) - self._offset() for character in read.quality]
+        details = [
+            f"@{read.identifier} {read.description}".rstrip(),
+            read.sequence,
+            "+",
+            read.quality,
+            "",
+            "Phred scores: " + " ".join(str(score) for score in scores),
+        ]
+        if read.fragment_start is not None and read.fragment_end is not None:
+            details.append(
+                f"Fragment: {read.fragment_start}–{read.fragment_end} "
+                f"({read.fragment_end - read.fragment_start} bp)"
+            )
+        if read.group:
+            details.append(f"Group: {read.group}")
+        self.detail.setPlainText("\n".join(details))
+
+    def _offset(self) -> int:
+        if self._stats is not None:
+            return self._stats.quality_offset
+        return 33
+
+    def _copy_current(self) -> None:
+        QGuiApplication.clipboard().setText(self.detail.toPlainText())
+
+
 class ResultsPanel(QTabWidget):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.overview = OverviewView()
         self.charts = ChartsStatsView()
         self.sequences = SequencesView()
+        self.reads = ReadsView()
         self.alignments = AlignmentView()
         self.addTab(self.overview, "Overview")
         self.addTab(self.charts, "Analysis")
         self.addTab(self.sequences, "Sequences")
+        self.addTab(self.reads, "Reads")
         self.addTab(self.alignments, "Alignments")
         self.setTabToolTip(1, "Distributions, comparisons and per-sequence diagnostics")
         self.setTabToolTip(2, "Generated sequences")
-        self.setTabToolTip(3, "Gapped alignment viewer")
+        self.setTabToolTip(3, "FASTQ read inspector and read quality charts")
+        self.setTabToolTip(4, "Gapped alignment viewer")
         self.tabBar().setUsesScrollButtons(False)
         self.tabBar().setElideMode(Qt.TextElideMode.ElideNone)
+        self.reads_index = self.indexOf(self.reads)
         self.alignment_index = self.indexOf(self.alignments)
+        self.setTabVisible(self.reads_index, False)
         self.setTabVisible(self.alignment_index, False)
         self._result: RunResult | None = None
 
@@ -878,14 +1145,22 @@ class ResultsPanel(QTabWidget):
     def set_result(self, result: RunResult) -> None:
         self._result = result
         self.set_alignment_mode(result.is_alignment)
+        if result.fastq_stats is None and self.currentWidget() is self.reads:
+            self.setCurrentWidget(self.overview)
+        self.setTabVisible(self.reads_index, result.fastq_stats is not None)
         self.overview.set_result(result)
         self.charts.set_result(result)
         self.sequences.set_result(result)
+        self.reads.set_result(result)
         self.alignments.set_result(result)
 
     def clear(self) -> None:
         self._result = None
+        if self.currentWidget() is self.reads:
+            self.setCurrentWidget(self.overview)
+        self.setTabVisible(self.reads_index, False)
         self.overview.clear()
         self.charts.clear()
         self.sequences.clear()
+        self.reads.clear()
         self.alignments.clear()

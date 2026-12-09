@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from .domain.fastq import FastqSpec
 from .domain.models import (
     AlignmentGroup,
     AppState,
@@ -33,6 +34,7 @@ __version__ = _read_version()
 __all__ = [
     "AlignmentGroup",
     "AppState",
+    "FastqSpec",
     "GeneralSettings",
     "InsertSpec",
     "ReferenceSpec",

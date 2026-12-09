@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .fastq import FastqSpec
+
 
 @dataclass
 class RandomBatchStats:
@@ -100,6 +102,59 @@ class SummaryStats:
 
 
 @dataclass
+class FastqReadInfo:
+    """A single FASTQ record kept for the read inspector."""
+
+    identifier: str
+    description: str = ""
+    sequence: str = ""
+    quality: str = ""
+    read_number: int = 1
+    mean_quality: float = 0.0
+    min_quality: int = 0
+    simulated_errors: bool = False
+    pair_index: int = 0
+    fragment_start: int | None = None
+    fragment_end: int | None = None
+    group: str = ""
+
+
+@dataclass
+class FastqStats:
+    """Aggregated, streaming statistics for a FASTQ run."""
+
+    read_count: int = 0
+    read_count_r1: int = 0
+    read_count_r2: int = 0
+    paired: bool = False
+    encoding: str = "phred+33"
+    quality_offset: int = 33
+    simulated_error_reads: int = 0
+    mean_quality: float = 0.0
+    min_quality: int = 0
+    max_quality: int = 0
+    length_counts: dict[int, int] = field(default_factory=dict)
+    quality_counts: dict[int, int] = field(default_factory=dict)
+    quality_by_position: list[float] = field(default_factory=list)
+    insert_sizes: list[int] = field(default_factory=list)
+    reads: list[FastqReadInfo] = field(default_factory=list)
+    truncated: bool = False
+
+    @property
+    def mean_length(self) -> float:
+        total = sum(self.length_counts.values())
+        if not total:
+            return 0.0
+        return sum(length * count for length, count in self.length_counts.items()) / total
+
+    @property
+    def mean_insert_size(self) -> float | None:
+        if not self.insert_sizes:
+            return None
+        return sum(self.insert_sizes) / len(self.insert_sizes)
+
+
+@dataclass
 class RunResult:
     seed: int
     mode: str
@@ -117,6 +172,14 @@ class RunResult:
     alignment_report: AlignmentReport | None = None
     sequences: list[SequenceInfo] = field(default_factory=list)
     summary: SummaryStats = field(default_factory=SummaryStats)
+    fastq_r1_path: Path | None = None
+    fastq_r2_path: Path | None = None
+    fastq: FastqSpec | None = None
+    fastq_stats: FastqStats | None = None
+
+    @property
+    def has_fastq(self) -> bool:
+        return self.fastq_stats is not None
 
     @property
     def is_alignment(self) -> bool:

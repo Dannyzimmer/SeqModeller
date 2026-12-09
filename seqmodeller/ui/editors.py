@@ -26,12 +26,14 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from ..domain.fastq import DEFAULT_PROFILE, FastqSpec, quality_max
 from ..domain.models import AlignmentGroup, InsertSpec, ReferenceSpec, RepeatSpec, SequenceBatch
 from ..domain.molecules import Molecule, get_molecule
 from .help import (
     ALIGNMENT_HELP,
     BATCH_HELP,
     COMPOSITION_HELP,
+    FASTQ_HELP,
     INSERT_HELP,
     REFERENCE_HELP,
     REPEAT_HELP,
@@ -801,3 +803,382 @@ class GroupEditor(QWidget):
         self._group.gap_mean = self.gap_mean.value()
         self._group.composition = self.composition.composition()
         self.changed.emit()
+
+
+class FastqEditor(QWidget):
+    """Editor for the optional FASTQ sequencing layer."""
+
+    changed = pyqtSignal()
+
+    def __init__(self, parent=None, *, show_enable: bool = True) -> None:
+        super().__init__(parent)
+        self._spec: FastqSpec | None = None
+        self._molecule = get_molecule("dna")
+        self._loading = False
+
+        layout = QVBoxLayout(self)
+        box = QGroupBox("FASTQ output")
+        form = QFormLayout(box)
+        self.enable = QCheckBox("Enable FASTQ sequencing output")
+        if show_enable:
+            add_help_row(form, "", self.enable, "FASTQ output", FASTQ_HELP["enabled"])
+        else:
+            self.enable.setChecked(True)
+            self.enable.setVisible(False)
+
+        self.layout_combo = QComboBox()
+        self.layout_combo.addItem("Single-end", "single")
+        self.layout_combo.addItem("Paired-end", "paired")
+        add_help_row(form, "Layout", self.layout_combo, "Read layout", FASTQ_HELP["layout"])
+
+        self.body = QWidget()
+        body_layout = QVBoxLayout(self.body)
+        body_layout.setContentsMargins(0, 0, 0, 0)
+        body_form = QFormLayout()
+        self.split = QCheckBox("Split into fixed-length reads")
+        add_help_row(body_form, "", self.split, "Split reads", FASTQ_HELP["split"])
+        self.read_length = QSpinBox()
+        self.read_length.setRange(1, 10_000_000)
+        self.read_length.setValue(150)
+        self.read_length_row = add_help_row(
+            body_form, "Read length", self.read_length, "Read length", FASTQ_HELP["read_length"]
+        )
+
+        self.paired_container = QWidget()
+        paired_form = QFormLayout(self.paired_container)
+        paired_form.setContentsMargins(0, 0, 0, 0)
+        self.pairs = QSpinBox()
+        self.pairs.setRange(1, 1_000_000)
+        add_help_row(paired_form, "Pairs per sequence", self.pairs, "Pairs per sequence", FASTQ_HELP["pairs"])
+        self.insert_min = QSpinBox()
+        self.insert_max = QSpinBox()
+        for spin in (self.insert_min, self.insert_max):
+            spin.setRange(1, 100_000_000)
+        self.insert_mean = QDoubleSpinBox()
+        self.insert_mean.setDecimals(1)
+        self.insert_mean.setRange(1, 100_000_000)
+        add_help_fields_row(
+            paired_form,
+            "Insert size",
+            [
+                ("Min", self.insert_min, "Insert minimum", FASTQ_HELP["insert_min"]),
+                ("Max", self.insert_max, "Insert maximum", FASTQ_HELP["insert_max"]),
+                ("Mean", self.insert_mean, "Insert mean", FASTQ_HELP["insert_mean"]),
+            ],
+        )
+        body_form.addRow(self.paired_container)
+
+        self.quality_mode = QComboBox()
+        self.quality_mode.addItem("Constant", "constant")
+        self.quality_mode.addItem("Profile", "profile")
+        self.quality_mode.addItem("Uniform", "uniform")
+        self.quality_mode.addItem("Normal", "normal")
+        add_help_row(
+            body_form,
+            "Quality model",
+            self.quality_mode,
+            "Quality model",
+            FASTQ_HELP["quality_mode"],
+        )
+
+        self.quality_stack = QStackedWidget()
+        constant_page = QWidget()
+        constant_form = QFormLayout(constant_page)
+        constant_form.setContentsMargins(0, 0, 0, 0)
+        self.quality_value = QSpinBox()
+        self.quality_value.setRange(0, 93)
+        self.quality_value.setValue(30)
+        add_help_row(
+            constant_form,
+            "Score",
+            self.quality_value,
+            "Constant quality",
+            FASTQ_HELP["quality_value"],
+        )
+        self.quality_stack.addWidget(constant_page)
+
+        profile_page = QWidget()
+        profile_form = QFormLayout(profile_page)
+        profile_form.setContentsMargins(0, 0, 0, 0)
+        self.quality_scores = QLineEdit()
+        self.quality_scores.setPlaceholderText("40, 39, 38, 37, 36, 35")
+        add_help_row(
+            profile_form,
+            "Scores",
+            self.quality_scores,
+            "Quality profile",
+            FASTQ_HELP["quality_scores"],
+        )
+        self.quality_stack.addWidget(profile_page)
+
+        uniform_page = QWidget()
+        uniform_form = QFormLayout(uniform_page)
+        uniform_form.setContentsMargins(0, 0, 0, 0)
+        self.uniform_min = QSpinBox()
+        self.uniform_max = QSpinBox()
+        for spin in (self.uniform_min, self.uniform_max):
+            spin.setRange(0, 93)
+        self.uniform_max.setValue(40)
+        add_help_fields_row(
+            uniform_form,
+            "Range",
+            [
+                ("Min", self.uniform_min, "Quality minimum", FASTQ_HELP["quality_min"]),
+                ("Max", self.uniform_max, "Quality maximum", FASTQ_HELP["quality_max"]),
+            ],
+        )
+        self.quality_stack.addWidget(uniform_page)
+
+        normal_page = QWidget()
+        normal_form = QFormLayout(normal_page)
+        normal_form.setContentsMargins(0, 0, 0, 0)
+        self.normal_mean = QDoubleSpinBox()
+        self.normal_mean.setRange(0, 93)
+        self.normal_mean.setDecimals(2)
+        self.normal_mean.setValue(35.0)
+        self.normal_sd = QDoubleSpinBox()
+        self.normal_sd.setRange(0, 100)
+        self.normal_sd.setDecimals(2)
+        self.normal_sd.setValue(3.0)
+        add_help_fields_row(
+            normal_form,
+            "Normal",
+            [
+                ("Mean", self.normal_mean, "Quality mean", FASTQ_HELP["quality_mean"]),
+                ("SD", self.normal_sd, "Quality standard deviation", FASTQ_HELP["quality_sd"]),
+            ],
+        )
+        self.normal_min = QSpinBox()
+        self.normal_max = QSpinBox()
+        for spin in (self.normal_min, self.normal_max):
+            spin.setRange(0, 93)
+        self.normal_max.setValue(40)
+        add_help_fields_row(
+            normal_form,
+            "Clipping",
+            [
+                ("Min", self.normal_min, "Quality minimum", FASTQ_HELP["quality_min"]),
+                ("Max", self.normal_max, "Quality maximum", FASTQ_HELP["quality_max"]),
+            ],
+        )
+        self.quality_stack.addWidget(normal_page)
+        body_form.addRow("Quality parameters", self.quality_stack)
+
+        self.encoding = QComboBox()
+        self.encoding.addItem("phred+33", "phred+33")
+        self.encoding.addItem("phred+64", "phred+64")
+        add_help_row(body_form, "Encoding", self.encoding, "Quality encoding", FASTQ_HELP["encoding"])
+
+        self.simulate = QCheckBox("Simulate sequencing errors from quality scores")
+        add_help_row(
+            body_form,
+            "",
+            self.simulate,
+            "Simulated errors",
+            FASTQ_HELP["simulate_errors"],
+        )
+        self.error_note = QLabel(
+            "Only FASTQ reads contain simulated errors; FASTA, genome and aligned "
+            "outputs remain error-free."
+        )
+        self.error_note.setObjectName("Muted")
+        self.error_note.setWordWrap(True)
+        body_form.addRow("", self.error_note)
+
+        self.compressed = QCheckBox("Compress output as .gz")
+        add_help_row(
+            body_form,
+            "",
+            self.compressed,
+            "Gzip compression",
+            FASTQ_HELP["compressed"],
+        )
+
+        body_layout.addLayout(body_form)
+        form.addRow(self.body)
+
+        self.protein_note = QLabel(
+            "FASTQ output is only available for DNA and RNA. Switch the molecule to "
+            "enable it."
+        )
+        self.protein_note.setObjectName("Muted")
+        self.protein_note.setWordWrap(True)
+        form.addRow(self.protein_note)
+        layout.addWidget(box)
+        layout.addStretch(1)
+
+        self.enable.toggled.connect(self._visibility_changed)
+        self.layout_combo.currentIndexChanged.connect(self._visibility_changed)
+        self.split.toggled.connect(self._visibility_changed)
+        self.quality_mode.currentIndexChanged.connect(self._quality_mode_changed)
+        self.encoding.currentIndexChanged.connect(self._encoding_changed)
+        for widget in (
+            self.read_length,
+            self.pairs,
+            self.insert_min,
+            self.insert_max,
+            self.quality_value,
+            self.uniform_min,
+            self.uniform_max,
+            self.normal_min,
+            self.normal_max,
+        ):
+            widget.valueChanged.connect(self._save)
+        for widget in (self.insert_mean, self.normal_mean, self.normal_sd):
+            widget.valueChanged.connect(self._save)
+        for widget in (self.split, self.compressed):
+            widget.toggled.connect(self._save)
+        self.simulate.toggled.connect(self._visibility_changed)
+        self.quality_scores.textChanged.connect(self._save)
+        self._update_visibility()
+
+    def set_spec(self, spec: FastqSpec, molecule: Molecule) -> None:
+        self._loading = True
+        self._spec = spec
+        self._molecule = molecule
+        self.enable.setChecked(spec.enabled)
+        self.layout_combo.setCurrentIndex(
+            max(0, self.layout_combo.findData("paired" if spec.paired_end else "single"))
+        )
+        self.split.setChecked(spec.read_length is not None)
+        self.read_length.setValue(spec.read_length or 150)
+        self.pairs.setValue(max(1, spec.pairs_per_sequence))
+        self.insert_min.setValue(max(1, spec.insert_min))
+        self.insert_max.setValue(max(1, spec.insert_max))
+        self.insert_mean.setValue(max(1.0, spec.insert_mean))
+        self.quality_mode.setCurrentIndex(
+            max(0, self.quality_mode.findData(spec.quality_mode))
+        )
+        self.quality_value.setValue(spec.quality_value)
+        self.quality_scores.setText(
+            ", ".join(str(score) for score in (spec.quality_scores or DEFAULT_PROFILE))
+        )
+        self.uniform_min.setValue(spec.quality_min)
+        self.uniform_max.setValue(spec.quality_max)
+        self.normal_min.setValue(spec.quality_min)
+        self.normal_max.setValue(spec.quality_max)
+        self.normal_mean.setValue(spec.quality_mean)
+        self.normal_sd.setValue(spec.quality_sd)
+        self.encoding.setCurrentIndex(
+            max(0, self.encoding.findData(spec.encoding))
+        )
+        self.simulate.setChecked(spec.simulate_errors)
+        self.compressed.setChecked(spec.compressed)
+        self._apply_ranges(spec.encoding_limit)
+        self._update_quality_stack()
+        self._loading = False
+        self._update_visibility()
+
+    def _apply_ranges(self, limit: int) -> None:
+        for spin in (
+            self.quality_value,
+            self.uniform_min,
+            self.uniform_max,
+            self.normal_min,
+            self.normal_max,
+        ):
+            spin.setMaximum(limit)
+        self.normal_mean.setMaximum(float(limit))
+        if self.quality_value.value() > limit:
+            self.quality_value.setValue(limit)
+        if self.uniform_max.value() > limit:
+            self.uniform_max.setValue(limit)
+        if self.normal_max.value() > limit:
+            self.normal_max.setValue(limit)
+
+    def _update_quality_stack(self) -> None:
+        mode = self.quality_mode.currentData() or "constant"
+        index = {"constant": 0, "profile": 1, "uniform": 2, "normal": 3}.get(mode, 0)
+        self.quality_stack.setCurrentIndex(index)
+
+    def _quality_mode_changed(self, *_args) -> None:
+        self._update_quality_stack()
+        self._save()
+
+    def _encoding_changed(self, *_args) -> None:
+        encoding = self.encoding.currentData() or "phred+33"
+        self._apply_ranges(quality_max(encoding))
+        self._save()
+
+    def _visibility_changed(self, *_args) -> None:
+        self._update_visibility()
+        self._save()
+
+    def _update_visibility(self) -> None:
+        nucleic = self._molecule.nucleic
+        self.protein_note.setVisible(not nucleic)
+        self.enable.setEnabled(nucleic)
+        self.body.setEnabled(nucleic and self.enable.isChecked())
+        paired = (self.layout_combo.currentData() or "single") == "paired"
+        self.paired_container.setVisible(paired)
+        self.split.setVisible(not paired)
+        self.read_length.setEnabled(paired or self.split.isChecked())
+        self.error_note.setVisible(self.simulate.isChecked())
+
+    def _save(self, *_args) -> None:
+        if self._loading or self._spec is None:
+            return
+        spec = FastqSpec(
+            enabled=self.enable.isChecked() and self._molecule.nucleic,
+            paired_end=(self.layout_combo.currentData() or "single") == "paired",
+            read_length=None,
+            pairs_per_sequence=self.pairs.value(),
+            insert_min=self.insert_min.value(),
+            insert_max=self.insert_max.value(),
+            insert_mean=self.insert_mean.value(),
+            quality_mode=self.quality_mode.currentData() or "constant",
+            quality_value=self.quality_value.value(),
+            quality_scores=_parse_scores(self.quality_scores.text()),
+            quality_min=(
+                self.uniform_min.value()
+                if (self.quality_mode.currentData() or "constant") == "uniform"
+                else self.normal_min.value()
+            ),
+            quality_max=(
+                self.uniform_max.value()
+                if (self.quality_mode.currentData() or "constant") == "uniform"
+                else self.normal_max.value()
+            ),
+            quality_mean=self.normal_mean.value(),
+            quality_sd=self.normal_sd.value(),
+            simulate_errors=self.simulate.isChecked(),
+            encoding=self.encoding.currentData() or "phred+33",
+            compressed=self.compressed.isChecked(),
+        )
+        if spec.paired_end or self.split.isChecked():
+            spec.read_length = self.read_length.value()
+        # Copy into the shared object so the rest of the application sees it.
+        for field_name in (
+            "enabled",
+            "paired_end",
+            "read_length",
+            "pairs_per_sequence",
+            "insert_min",
+            "insert_max",
+            "insert_mean",
+            "quality_mode",
+            "quality_value",
+            "quality_scores",
+            "quality_min",
+            "quality_max",
+            "quality_mean",
+            "quality_sd",
+            "simulate_errors",
+            "encoding",
+            "compressed",
+        ):
+            setattr(self._spec, field_name, getattr(spec, field_name))
+        self.changed.emit()
+
+
+def _parse_scores(text: str) -> list[int]:
+    values: list[int] = []
+    for chunk in text.replace(";", ",").replace(" ", ",").split(","):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        try:
+            values.append(int(chunk))
+        except ValueError:
+            continue
+    return values or list(DEFAULT_PROFILE)
