@@ -263,3 +263,33 @@ def test_generated_reference_contigs_fill_locus(qapp, tmp_path, monkeypatch):
     assert window.state.groups[0].locus_contig == "synthetic_genome02"
     window.state.dirty = False
     window.close()
+
+
+def test_locus_fields_hide_when_irrelevant(qapp, tmp_path, monkeypatch):
+    _patch_questions(monkeypatch)
+    window = MainWindow(FakeService(), SessionStore(tmp_path / "session.json"), draft_path=tmp_path / "draft.json")
+    window.auto_preview.setChecked(False)
+    window.state = window._new_alignment_state()
+    window._refresh_all()
+    labels = [window.sidebar.item(i).text() for i in range(window.sidebar.count())]
+    row = next(i for i, label in enumerate(labels) if label.startswith("G1"))
+    window.sidebar.setCurrentRow(row)
+    editor = window.group_editor
+
+    editor.use_locus.setChecked(False)
+    assert not editor.region_row.isHidden()
+    assert editor.region_label.isHidden() is False
+    assert editor.contig_row.isHidden()
+    assert editor.contig_label.isHidden()
+    assert editor.locus_row.isHidden()
+    assert editor.locus_label.isHidden()
+
+    editor.use_locus.setChecked(True)
+    assert editor.region_row.isHidden()
+    assert editor.region_label.isHidden()
+    assert not editor.contig_row.isHidden()
+    assert not editor.contig_label.isHidden()
+    assert not editor.locus_row.isHidden()
+    assert not editor.locus_label.isHidden()
+    window.state.dirty = False
+    window.close()

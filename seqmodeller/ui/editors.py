@@ -639,7 +639,7 @@ class GroupEditor(QWidget):
         self.region_max = QSpinBox()
         for spin in (self.region_min, self.region_max):
             spin.setRange(1, 100_000_000)
-        add_help_fields_row(
+        self.region_row = add_help_fields_row(
             form,
             "Region",
             [
@@ -647,14 +647,18 @@ class GroupEditor(QWidget):
                 ("Max", self.region_max, "Region maximum", ALIGNMENT_HELP["region_max"]),
             ],
         )
+        self.region_label = form.labelForField(self.region_row)
         self.contig = QComboBox()
         self.contig.setEditable(True)
         self.locus_start = QSpinBox()
         self.locus_end = QSpinBox()
         for spin in (self.locus_start, self.locus_end):
             spin.setRange(1, 1_000_000_000)
-        add_help_row(form, "Contig", self.contig, "Contig", ALIGNMENT_HELP["contig"])
-        add_help_fields_row(
+        self.contig_row = add_help_row(
+            form, "Contig", self.contig, "Contig", ALIGNMENT_HELP["contig"]
+        )
+        self.contig_label = form.labelForField(self.contig_row)
+        self.locus_row = add_help_fields_row(
             form,
             "Locus",
             [
@@ -662,6 +666,7 @@ class GroupEditor(QWidget):
                 ("End", self.locus_end, "Locus end", ALIGNMENT_HELP["locus_end"]),
             ],
         )
+        self.locus_label = form.labelForField(self.locus_row)
         self.identity = QDoubleSpinBox()
         self.identity.setDecimals(4)
         self.identity.setRange(0, 1)
@@ -778,10 +783,19 @@ class GroupEditor(QWidget):
 
     def _locus_toggled(self) -> None:
         locus = self.use_locus.isChecked()
+        self._set_row_visible(self.region_row, self.region_label, not locus)
+        self._set_row_visible(self.contig_row, self.contig_label, locus)
+        self._set_row_visible(self.locus_row, self.locus_label, locus)
         for widget in (self.region_min, self.region_max):
             widget.setEnabled(not locus)
         for widget in (self.contig, self.locus_start, self.locus_end):
             widget.setEnabled(locus)
+
+    @staticmethod
+    def _set_row_visible(widget: QWidget, label: QWidget | None, visible: bool) -> None:
+        widget.setVisible(visible)
+        if label is not None:
+            label.setVisible(visible)
 
     def _save(self, *_args) -> None:
         if self._loading or self._group is None:
