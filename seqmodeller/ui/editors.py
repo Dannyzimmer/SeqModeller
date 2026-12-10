@@ -6,6 +6,7 @@ from pathlib import Path
 
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (
+    QAbstractItemView,
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
@@ -44,6 +45,7 @@ from ..domain.molecules import Molecule, get_molecule
 from ..services.cohort import read_samples_csv, write_samples_csv
 from .help import (
     ALIGNMENT_HELP,
+    ANNOTATION_HELP,
     BATCH_HELP,
     COMPOSITION_HELP,
     FASTQ_HELP,
@@ -1751,3 +1753,111 @@ class SamplesEditor(QWidget):
         if not path.lower().endswith(".csv"):
             path += ".csv"
         write_samples_csv(self._state, path)
+
+
+class AnnotationsEditor(QWidget):
+    """Editor for reference-level GFF3/GTF annotation output."""
+
+    changed = pyqtSignal()
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._state: AppState | None = None
+        self._loading = False
+        layout = QVBoxLayout(self)
+        box = QGroupBox("Reference annotations")
+        box_layout = QVBoxLayout(box)
+        intro = QLabel(ANNOTATION_HELP["intro"])
+        intro.setWordWrap(True)
+        box_layout.addWidget(intro)
+        self.gff3 = QCheckBox("Write GFF3")
+        self.gtf = QCheckBox("Write GTF")
+        format_form = QFormLayout()
+        add_help_row(format_form, "GFF3", self.gff3, "GFF3", ANNOTATION_HELP["gff3"])
+        add_help_row(format_form, "GTF", self.gtf, "GTF", ANNOTATION_HELP["gtf"])
+        self.gff3.toggled.connect(self._changed)
+        self.gtf.toggled.connect(self._changed)
+        box_layout.addLayout(format_form)
+        self.warning = QLabel("")
+        self.warning.setWordWrap(True)
+        self.warning.setObjectName("Muted")
+        box_layout.addWidget(self.warning)
+        self.summary = QLabel("")
+        self.summary.setObjectName("Muted")
+        self.summary.setWordWrap(True)
+        box_layout.addWidget(self.summary)
+        self.table = QTableWidget(0, 5)
+        self.table.setHorizontalHeaderLabels(
+            ["Group", "Contig / region", "Region length", "Features", "Coverage"]
+        )
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.verticalHeader().setVisible(False)
+        self.table.horizontalHeader().setStretchLastSection(True)
+        box_layout.addWidget(self.table, 1)
+        layout.addWidget(box, 1)
+
+    def set_state(self, state: AppState) -> None:
+        self._state = state
+        self._loading = True
+        self.gff3.setChecked(state.annotations.gff3)
+        self.gtf.setChecked(state.annotations.gtf)
+        self._rebuild()
+        self._loading = False
+
+    def _changed(self, *_args) -> None:
+        if self._loading or self._state is None:
+            return
+        self._state.annotations.gff3 = self.gff3.isChecked()
+        self._state.annotations.gtf = self.gtf.isChecked()
+        self._rebuild()
+        self.changed.emit()
+
+    def _rebuild(self) -> None:
+        if self._state is None:
+            return
+        groups = self._state.groups
+        self.table.setRowCount(len(groups))
+        for row, group in enumerate(groups):
+            if group.use_locus:
+                contig = group.locus_contig or "—"
+                region = f"{contig}:{group.locus_start}-{group.locus_end}"
+                length = max(0, group.locus_end - group.locus_start + 1)
+            else:
+                region = f"random {group.region_min}-{group.region_max}"
+                length = group.region_max - group.region_min + 1
+            coverage = (
+                "shared by all samples"
+                if not (
+                    self._state.sample_seed_mode == SAMPLE_SEED_INDEPENDENT
+                    and not group.use_locus
+                )
+                else "base-seed loci; may differ per sample"
+            )
+            values = [group.group_id, region, str(length), "3", coverage]
+            for column, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                if column in (2, 3):
+                    item.setTextAlignment(
+                        Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+                    )
+                self.table.setItem(row, column, item)
+        formats = self._state.annotations.summary
+        self.summary.setText(
+            f"{len(groups)} group(s) → {len(groups) * 3} feature(s). "
+            f"Output: {formats}."
+        )
+        if (
+            self._state.annotations.enabled
+            and self._state.sample_seed_mode == SAMPLE_SEED_INDEPENDENT
+            and any(not group.use_locus for group in groups)
+        ):
+            self.warning.setText(
+                "Warning: reference annotations use the base seed. Independent "
+                "sample seeds with random-region groups can resolve different loci "
+                "per sample. Use fixed loci or shared sample seeds for a single "
+                "reference annotation."
+            )
+            self.warning.setVisible(True)
+        else:
+            self.warning.setVisible(False)

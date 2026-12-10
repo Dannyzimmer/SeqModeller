@@ -30,6 +30,8 @@ class ExportOptions:
     write_reference: bool = True
     write_stats: bool = False
     write_fastq: bool = True
+    write_gff3: bool = True
+    write_gtf: bool = True
     reference_name: str | None = None
 
 
@@ -44,6 +46,8 @@ class CohortExportOptions:
     write_reference: bool = True
     write_stats: bool = False
     write_fastq: bool = True
+    write_gff3: bool = True
+    write_gtf: bool = True
     write_samples_csv: bool = True
     write_manifest: bool = True
     write_checksums: bool = False
@@ -141,6 +145,15 @@ class ExportService:
                 _write_fastq_stats(result, fastq_target)
                 written.append(fastq_target)
 
+        if options.write_gff3 and result.gff_path is not None:
+            target = destination / f"{prefix}.gff3"
+            _copy(result.gff_path, target)
+            written.append(target)
+        if options.write_gtf and result.gtf_path is not None:
+            target = destination / f"{prefix}.gtf"
+            _copy(result.gtf_path, target)
+            written.append(target)
+
         return written
 
     def export_cohort(
@@ -211,6 +224,17 @@ def _export_cohort(
         _copy(cohort.reference_path, reference_target)
         written.append(reference_target)
 
+    gff_target: Path | None = None
+    if options.write_gff3 and cohort.gff_path is not None:
+        gff_target = destination / "reference.gff3"
+        _copy(cohort.gff_path, gff_target)
+        written.append(gff_target)
+    gtf_target: Path | None = None
+    if options.write_gtf and cohort.gtf_path is not None:
+        gtf_target = destination / "reference.gtf"
+        _copy(cohort.gtf_path, gtf_target)
+        written.append(gtf_target)
+
     for result in cohort.samples:
         sample_id = _safe_prefix(result.sample_id)
         sample_options = ExportOptions(
@@ -255,6 +279,10 @@ def _export_cohort(
         )
         if reference_target is not None:
             manifest["reference_path"] = reference_target.name
+        if gff_target is not None:
+            manifest["annotations"]["gff3"] = gff_target.name
+        if gtf_target is not None:
+            manifest["annotations"]["gtf"] = gtf_target.name
         atomic_write_json(target, manifest)
         written.append(target)
 

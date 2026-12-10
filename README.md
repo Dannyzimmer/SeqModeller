@@ -16,6 +16,7 @@ synthetic DNA, RNA and protein sequences. It is a PyQt6 frontend for the
   genome/proteome, with groups, loci, identity, gaps and variable positions.
 - Define **cohort samples** that share one reference and vary their per-group
   counts, then generate one dataset per sample in a single action.
+- Export **reference GFF3/GTF annotations** for the alignment group loci.
 - Inspect results immediately: the app generates into an internal cache, not
   into a user-selected output folder.
 - Explore compact, always-visible charts and a detailed **Analysis** view with distributions, target/observed comparisons and per-sequence diagnostics.
@@ -29,7 +30,7 @@ synthetic DNA, RNA and protein sequences. It is a PyQt6 frontend for the
 
 - Python 3.10 or newer.
 - PyQt6.
-- `fastamodeller>=1.5.0` with FASTQ support for FASTQ output.
+- `fastamodeller>=1.7.0` with FASTQ support for FASTQ output.
 
 ### `which fastamodeller` shows a different version
 
@@ -42,10 +43,10 @@ inside the app environment with:
 python -c "import fastamodeller; print(fastamodeller.__version__, fastamodeller.__file__)"
 ```
 
-If it is older than 1.5.0, upgrade that interpreter:
+If it is older than 1.7.0, upgrade that interpreter:
 
 ```bash
-python -m pip install --upgrade 'fastamodeller>=1.5.0'
+python -m pip install --upgrade 'fastamodeller>=1.7.0'
 ```
 
 For a local checkout that already includes FASTQ, install it in editable mode:
@@ -311,6 +312,26 @@ The manifest records the app and engine versions, reference seed, effective
 sample seeds, complete counts (including zeros), metadata, file paths and
 optional SHA-256 checksums.
 
+## Reference annotations (GFF3/GTF)
+
+Alignment experiments can write **one reference-level annotation** for the
+alignment group loci. Each group becomes a gene, a transcript/mRNA and an exon
+at its reference locus. Select **Annotations** in the alignment sidebar and
+enable GFF3, GTF or both.
+
+- The annotation is generated once per experiment/cohort, not once per sample.
+- It contains only `group` and `locus` attributes, so it is sample-independent.
+- Random-region groups are resolved with the base/reference seed. If sample
+  seeds are independent, the GUI warns that their actual loci may differ; use
+  fixed loci or shared sample seeds for a single reference annotation.
+- The **Annotations** results tab shows the gene models and group-level metrics.
+- Exports write `<prefix>.gff3`/`<prefix>.gtf` for a single run, or
+  `reference.gff3`/`reference.gtf` at the cohort root.
+- The manifest records the annotation seed, files and optional checksums.
+
+The GUI uses `fastamodeller annotate` and does not generate queries or FASTQ for
+the annotation.
+
 ## Alignments tab
 
 For alignment experiments, the app writes one gapped FASTA per group and shows
@@ -363,10 +384,13 @@ The export sheet writes only what you select:
 
 - Random: sequence FASTA, report, configuration JSON and FASTQ reads.
 - Alignment: query FASTA, reference FASTA, report, aligned FASTA per group,
-  configuration JSON, FASTQ reads and optional stats CSV.
+  configuration JSON, FASTQ reads, optional stats CSV and optional
+  reference-level GFF3/GTF annotations.
 - FASTQ exports use `<prefix>_R1.fastq[.gz]` and, for paired-end runs,
   `<prefix>_R2.fastq[.gz]`. An optional `<prefix>_fastq_stats.csv` lists the
   sampled reads and their quality summary.
+- Annotation exports use `<prefix>.gff3`/`<prefix>.gtf` for a single run and
+  `reference.gff3`/`reference.gtf` once at the cohort root.
 - Cohort: one folder per sample with the selected artifacts, a shared
   `reference.fasta`, `samples.csv`, `cohort_config.json` and `manifest.json`.
   Each sample folder keeps the exact configuration used for that sample and its
@@ -397,7 +421,7 @@ main.py                       # entry point
 seqmodeller/
   app.py                      # QApplication and internal CLI launcher
   domain/
-    models.py                 # AppState, batches, references, groups, samples
+    models.py                 # AppState, batches, references, groups, samples, annotations
     fastq.py                  # optional FASTQ sequencing settings
     molecules.py              # DNA/RNA/protein alphabets
     serialization.py          # random/alignment schemas and drafts
@@ -410,6 +434,7 @@ seqmodeller/
     workspace.py              # temporary runs and reference cache
     report_parser.py          # random and alignment report parsers
     fastq_analytics.py        # streaming FASTQ indexing and read statistics
+    annotation_reader.py      # GFF3/GTF parsing for the annotation view
     analytics.py              # streaming FASTA indexing and summaries
     exporter.py               # export artifacts
     session.py                # recent configs and last directory

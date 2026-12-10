@@ -8,11 +8,13 @@ from seqmodeller.domain.fastq import FastqSpec
 from seqmodeller.domain.models import (
     MODE_ALIGNMENT,
     SAMPLE_SEED_INDEPENDENT,
+    AnnotationSpec,
     AppState,
     SampleSpec,
 )
 from seqmodeller.errors import GenerationCancelled
 from seqmodeller.services.analytics import load_aligned_fasta
+from seqmodeller.services.annotation_reader import read_annotations
 from seqmodeller.services.cohort import read_samples_csv, write_samples_csv
 from seqmodeller.services.exporter import (
     CohortExportOptions,
@@ -475,3 +477,63 @@ def test_fastq_conversion_with_cycles_and_adapter(tmp_path):
     record = list(iter_fastq(output))[0]
     assert len(record[1]) == 10
     assert record[1].endswith("AGAT")
+
+
+def test_alignment_run_generates_reference_annotations(tmp_path):
+    service = RunService(fastq_cli(), WorkspaceManager(tmp_path / "cache"))
+    state = make_alignment_state()
+    state.annotations = AnnotationSpec(gff3=True, gtf=True)
+    result = service.run(state, sampled=False)
+    assert result.gff_path is not None and result.gff_path.exists()
+    assert result.gtf_path is not None and result.gtf_path.exists()
+    gff_text = result.gff_path.read_text(encoding="utf-8")
+    assert gff_text.startswith("##gff-version 3")
+    assert "ID=gene:G1" in gff_text
+    assert "n_queries" not in gff_text
+    assert "sequence-region chr10001" in gff_text
+    features = read_annotations(result.gff_path, result.gtf_path)
+    assert len(features) == 3
+    assert {feature.feature_type for feature in features} == {
+        "gene",
+        "mRNA",
+        "exon",
+    }
+
+
+def test_cohort_generates_one_reference_annotation(tmp_path):
+    service = RunService(fastq_cli(), WorkspaceManager(tmp_path / "cache"))
+    state = make_cohort_state()
+    state.annotations = AnnotationSpec(gff3=True, gtf=True)
+    cohort = service.run_cohort(state)
+    assert cohort.gff_path is not None and cohort.gff_path.exists()
+    assert cohort.gtf_path is not None and cohort.gtf_path.exists()
+    assert "n_queries" not in cohort.gff_path.read_text(encoding="utf-8")
+    for result in cohort.samples:
+        assert result.gff_path is None
+        assert result.gtf_path is None
+        assert not list(result.workspace.rglob("*.gff3"))
+        assert not list(result.workspace.rglob("*.gtf"))
+    assert len(read_annotations(cohort.gff_path, cohort.gtf_path)) == 3
+
+
+def test_cohort_export_writes_reference_annotation_once(tmp_path):
+    service = RunService(fastq_cli(), WorkspaceManager(tmp_path / "cache"))
+    state = make_cohort_state()
+    state.annotations = AnnotationSpec(gff3=True, gtf=True)
+    cohort = service.run_cohort(state)
+    destination = tmp_path / "export_annotations"
+    ExportService().export_cohort(
+        cohort,
+        state,
+        CohortExportOptions(destination=destination, prefix="cohort"),
+        engine_version=service.cli.version(),
+    )
+    root = destination / "cohort"
+    assert (root / "reference.gff3").exists()
+    assert (root / "reference.gtf").exists()
+    assert not list((root / "samples").rglob("*.gff3"))
+    assert not list((root / "samples").rglob("*.gtf"))
+    manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["annotations"]["gff3"] == "reference.gff3"
+    assert manifest["annotations"]["gtf"] == "reference.gtf"
+    assert manifest["annotations"]["seed"] == cohort.reference_seed

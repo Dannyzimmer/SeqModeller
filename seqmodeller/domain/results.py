@@ -160,6 +160,21 @@ class FastqStats:
 
 
 @dataclass
+class AnnotationFeatureInfo:
+    seqid: str
+    feature_type: str
+    start: int
+    end: int
+    strand: str = "+"
+    group: str = ""
+    locus: str = ""
+    source: str = ""
+    score: str = "."
+    phase: str = "."
+    attributes: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
 class RunResult:
     seed: int
     mode: str
@@ -173,6 +188,8 @@ class RunResult:
     aligned_dir: Path | None = None
     config_path: Path | None = None
     aligned_files: dict[str, Path] = field(default_factory=dict)
+    gff_path: Path | None = None
+    gtf_path: Path | None = None
     random_report: RandomReport | None = None
     alignment_report: AlignmentReport | None = None
     sequences: list[SequenceInfo] = field(default_factory=list)
@@ -209,6 +226,8 @@ class CohortRunResult:
     samples: list[RunResult] = field(default_factory=list)
     config_path: Path | None = None
     manifest_path: Path | None = None
+    gff_path: Path | None = None
+    gtf_path: Path | None = None
     sampled: bool = False
     sample_seed_mode: str = "shared"
 

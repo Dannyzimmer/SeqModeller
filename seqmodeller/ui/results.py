@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from PyQt6.QtCore import QAbstractTableModel, QEvent, QModelIndex, Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QFont, QGuiApplication, QKeySequence, QPainter, QShortcut
 from PyQt6.QtWidgets import (
@@ -30,6 +32,7 @@ from PyQt6.QtWidgets import (
 )
 
 from ..domain.fastq import quality_max
+from ..domain.models import AlignmentGroup
 from ..domain.results import (
     AlignmentSequenceStats,
     CohortRunResult,
@@ -38,6 +41,7 @@ from ..domain.results import (
     RunResult,
 )
 from ..services.analytics import load_aligned_fasta, read_sequence
+from ..services.annotation_reader import read_annotations
 from .charts import (
     DATA_COLORS,
     CompositionBar,
@@ -1282,6 +1286,102 @@ class CohortView(QWidget):
             self.sample_selected.emit(self._cohort.samples[row].sample_id)
 
 
+class AnnotationView(QWidget):
+    """Reference-level gene models generated for the alignment loci."""
+
+    HEADERS = [
+        "Contig",
+        "Type",
+        "Start",
+        "End",
+        "Strand",
+        "Group",
+        "Locus",
+        "Identity",
+        "Gap rate",
+        "Variable",
+        "Default count",
+    ]
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        layout = QVBoxLayout(self)
+        self.summary = QLabel("No reference annotations generated.")
+        self.summary.setObjectName("Muted")
+        self.summary.setWordWrap(True)
+        layout.addWidget(self.summary)
+        self.table = QTableWidget(0, len(self.HEADERS))
+        self.table.setHorizontalHeaderLabels(self.HEADERS)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setAlternatingRowColors(True)
+        self.table.verticalHeader().setVisible(False)
+        self.table.horizontalHeader().setStretchLastSection(True)
+        layout.addWidget(self.table, 1)
+        self._features = 0
+
+    def clear(self) -> None:
+        self._features = 0
+        self.summary.setText("No reference annotations generated.")
+        self.table.setRowCount(0)
+
+    def set_reference(
+        self,
+        gff_path,
+        gtf_path,
+        seed: int,
+        groups: list[AlignmentGroup],
+    ) -> None:
+        features = read_annotations(gff_path, gtf_path)
+        if not features:
+            self.clear()
+            return
+        group_map = {group.group_id: group for group in groups}
+        genes = sum(1 for feature in features if feature.feature_type == "gene")
+        transcripts = sum(
+            1
+            for feature in features
+            if feature.feature_type in ("mRNA", "transcript")
+        )
+        exons = sum(1 for feature in features if feature.feature_type == "exon")
+        contigs = len({feature.seqid for feature in features})
+        formats = []
+        if gff_path is not None and Path(gff_path).exists():
+            formats.append("GFF3")
+        if gtf_path is not None and Path(gtf_path).exists():
+            formats.append("GTF")
+        self.summary.setText(
+            f"{genes} gene(s), {transcripts} transcript(s), {exons} exon(s) "
+            f"across {contigs} contig(s) · annotation seed {seed} · "
+            f"{' + '.join(formats) or 'no file'}"
+        )
+        self.table.setRowCount(len(features))
+        for row, feature in enumerate(features):
+            group = group_map.get(feature.group)
+            values = [
+                feature.seqid,
+                feature.feature_type,
+                str(feature.start),
+                str(feature.end),
+                feature.strand,
+                feature.group or "—",
+                feature.locus or "—",
+                f"{group.identity:.4f}" if group is not None else "—",
+                f"{group.gap_rate:.4f}" if group is not None else "—",
+                f"{group.variable_positions:.4f}" if group is not None else "—",
+                str(group.count) if group is not None else "—",
+            ]
+            for column, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                if column in (2, 3, 7, 8, 9, 10):
+                    item.setTextAlignment(
+                        Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+                    )
+                self.table.setItem(row, column, item)
+        self._features = len(features)
+
+
 class ResultsPanel(QTabWidget):
     sample_selected = pyqtSignal(str)
 
@@ -1293,25 +1393,30 @@ class ResultsPanel(QTabWidget):
         self.reads = ReadsView()
         self.alignments = AlignmentView()
         self.cohort = CohortView()
+        self.annotations = AnnotationView()
         self.addTab(self.overview, "Overview")
         self.addTab(self.charts, "Analysis")
         self.addTab(self.sequences, "Sequences")
         self.addTab(self.reads, "Reads")
         self.addTab(self.alignments, "Alignments")
         self.addTab(self.cohort, "Cohort")
+        self.addTab(self.annotations, "Annotations")
         self.setTabToolTip(1, "Distributions, comparisons and per-sequence diagnostics")
         self.setTabToolTip(2, "Generated sequences")
         self.setTabToolTip(3, "FASTQ read inspector and read quality charts")
         self.setTabToolTip(4, "Gapped alignment viewer")
         self.setTabToolTip(5, "Cohort samples and per-sample profiles")
+        self.setTabToolTip(6, "Reference GFF3/GTF gene models for the alignment loci")
         self.tabBar().setUsesScrollButtons(False)
         self.tabBar().setElideMode(Qt.TextElideMode.ElideNone)
         self.reads_index = self.indexOf(self.reads)
         self.alignment_index = self.indexOf(self.alignments)
         self.cohort_index = self.indexOf(self.cohort)
+        self.annotations_index = self.indexOf(self.annotations)
         self.setTabVisible(self.reads_index, False)
         self.setTabVisible(self.alignment_index, False)
         self.setTabVisible(self.cohort_index, False)
+        self.setTabVisible(self.annotations_index, False)
         self.cohort.sample_selected.connect(self.sample_selected.emit)
         self._result: RunResult | None = None
 
@@ -1324,14 +1429,32 @@ class ResultsPanel(QTabWidget):
         self._result = result
         self.setTabVisible(self.cohort_index, False)
         self.cohort.clear()
+        self.setTabVisible(self.annotations_index, False)
+        self.annotations.clear()
         self._set_sample_views(result)
 
     def set_cohort(self, cohort: CohortRunResult) -> None:
         self.setTabVisible(self.cohort_index, True)
         self.cohort.set_cohort(cohort)
+        self.setTabVisible(self.annotations_index, False)
+        self.annotations.clear()
         if cohort.samples:
             self._set_sample_views(cohort.samples[0])
         self.setCurrentWidget(self.cohort)
+
+    def set_annotations(
+        self,
+        gff_path,
+        gtf_path,
+        seed: int,
+        groups: list[AlignmentGroup],
+    ) -> None:
+        if gff_path is None and gtf_path is None:
+            self.setTabVisible(self.annotations_index, False)
+            self.annotations.clear()
+            return
+        self.annotations.set_reference(gff_path, gtf_path, seed, groups)
+        self.setTabVisible(self.annotations_index, True)
 
     def select_sample(self, result: RunResult) -> None:
         self._set_sample_views(result)
@@ -1354,9 +1477,11 @@ class ResultsPanel(QTabWidget):
             self.setCurrentWidget(self.overview)
         self.setTabVisible(self.reads_index, False)
         self.setTabVisible(self.cohort_index, False)
+        self.setTabVisible(self.annotations_index, False)
         self.overview.clear()
         self.charts.clear()
         self.sequences.clear()
         self.reads.clear()
         self.alignments.clear()
         self.cohort.clear()
+        self.annotations.clear()

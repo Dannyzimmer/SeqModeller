@@ -81,6 +81,7 @@ def test_alignment_editor_and_sidebar(qapp, tmp_path, monkeypatch):
         "Reference",
         "Samples · 0",
         "G1 · 5 seq",
+        "Annotations · off",
         "FASTQ · off",
     ]
     window.sidebar.setCurrentRow(2)
@@ -454,5 +455,89 @@ def test_fastq_editor_cycles_and_adapter(qapp, tmp_path, monkeypatch):
     assert window.state.fastq.cycles is None
     assert window.state.fastq.adapter_3prime == ""
     assert editor.adapter_row.isHidden()
+    window.state.dirty = False
+    window.close()
+
+
+def test_annotations_editor_toggles_formats(qapp, tmp_path, monkeypatch):
+    _patch_questions(monkeypatch)
+    window = MainWindow(FakeService(), SessionStore(tmp_path / "session.json"), draft_path=tmp_path / "draft.json")
+    window.auto_preview.setChecked(False)
+    window.state = window._new_alignment_state()
+    window._refresh_all()
+    labels = [window.sidebar.item(i).text() for i in range(window.sidebar.count())]
+    row = labels.index("Annotations · off")
+    window.sidebar.setCurrentRow(row)
+    editor = window.annotations_editor
+    assert window.editor_stack.currentWidget() is editor
+    assert editor.table.rowCount() == 1
+    editor.gff3.setChecked(True)
+    assert window.state.annotations.gff3 is True
+    assert window.sidebar.item(row).text() == "Annotations · GFF3"
+    editor.gtf.setChecked(True)
+    assert window.state.annotations.gtf is True
+    assert window.sidebar.item(row).text() == "Annotations · GFF3+GTF"
+    window.state.dirty = False
+    window.close()
+
+
+def test_annotations_tab_shows_reference_features(qapp, tmp_path, monkeypatch):
+    _patch_questions(monkeypatch)
+    window = MainWindow(FakeService(), SessionStore(tmp_path / "session.json"), draft_path=tmp_path / "draft.json")
+    window.auto_preview.setChecked(False)
+    window.state = window._new_alignment_state()
+    gff = tmp_path / "reference.gff3"
+    gff.write_text(
+        "##gff-version 3\n"
+        "##sequence-region chr10001 1 1000\n"
+        "chr10001\tfastaModeller\tgene\t10\t30\t.\t+\t.\t"
+        "ID=gene:G1;Name=G1;group=G1;locus=chr10001:10-30\n"
+        "chr10001\tfastaModeller\tmRNA\t10\t30\t.\t+\t.\t"
+        "ID=transcript:G1;Parent=gene:G1;group=G1\n"
+        "chr10001\tfastaModeller\texon\t10\t30\t.\t+\t.\t"
+        "ID=exon:G1;Parent=transcript:G1;group=G1\n",
+        encoding="utf-8",
+    )
+    window.results.set_annotations(gff, None, 7, window.state.groups)
+    assert window.results.isTabVisible(window.results.annotations_index)
+    assert window.results.annotations.table.rowCount() == 3
+    assert "3 gene" not in window.results.annotations.summary.text()
+    assert "1 gene" in window.results.annotations.summary.text()
+    window.state.dirty = False
+    window.close()
+
+
+def test_cohort_annotations_tab_uses_reference_file(qapp, tmp_path, monkeypatch):
+    _patch_questions(monkeypatch)
+    from seqmodeller.domain.results import CohortRunResult, RunResult
+
+    window = MainWindow(FakeService(), SessionStore(tmp_path / "session.json"), draft_path=tmp_path / "draft.json")
+    window.auto_preview.setChecked(False)
+    window.state = window._new_alignment_state()
+    gff = tmp_path / "reference.gff3"
+    gff.write_text(
+        "##gff-version 3\n"
+        "chr10001\tfastaModeller\tgene\t10\t30\t.\t+\t.\t"
+        "ID=gene:G1;group=G1;locus=chr10001:10-30\n",
+        encoding="utf-8",
+    )
+    result = RunResult(
+        seed=7,
+        mode="alignment",
+        molecule="dna",
+        sampled=False,
+        workspace=tmp_path,
+        sample_id="s1",
+    )
+    cohort = CohortRunResult(
+        reference_seed=7,
+        reference_path=None,
+        workspace=tmp_path,
+        samples=[result],
+        gff_path=gff,
+    )
+    window._on_cohort_finished(cohort)
+    assert window.results.isTabVisible(window.results.annotations_index)
+    assert window.results.annotations.table.rowCount() == 1
     window.state.dirty = False
     window.close()

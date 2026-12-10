@@ -13,6 +13,7 @@ from .models import (
     SAMPLE_SEED_INDEPENDENT,
     SAMPLE_SEED_SHARED,
     AlignmentGroup,
+    AnnotationSpec,
     AppState,
     GeneralSettings,
     InsertSpec,
@@ -954,6 +955,20 @@ def _parse_samples(value: Any, issues: list[ValidationIssue]) -> list[SampleSpec
     return samples
 
 
+def _parse_annotations(
+    value: Any, issues: list[ValidationIssue]
+) -> AnnotationSpec:
+    if value is None:
+        return AnnotationSpec()
+    if not isinstance(value, Mapping):
+        issues.append(ValidationIssue("annotations", "must be an object"))
+        return AnnotationSpec()
+    return AnnotationSpec(
+        gff3=_to_bool(value.get("gff3"), "annotations.gff3", False, issues),
+        gtf=_to_bool(value.get("gtf"), "annotations.gtf", False, issues),
+    )
+
+
 def _apply_seqmodeller_extensions(
     state: AppState, data: Mapping[str, Any], issues: list[ValidationIssue]
 ) -> None:
@@ -979,6 +994,7 @@ def _apply_seqmodeller_extensions(
             )
         )
     state.samples = _parse_samples(raw.get("samples"), issues)
+    state.annotations = _parse_annotations(raw.get("annotations"), issues)
     if "auto_preview" in raw:
         state.settings.auto_preview = bool(raw.get("auto_preview"))
     if "fastq_compressed" in raw:
@@ -994,6 +1010,10 @@ def state_to_saved_config(state: AppState) -> dict[str, Any]:
         "metadata": {str(key): str(value) for key, value in state.metadata.items()},
         "sample_seed_mode": state.sample_seed_mode,
         "samples": [_sample_to_document(sample) for sample in state.samples],
+        "annotations": {
+            "gff3": state.annotations.gff3,
+            "gtf": state.annotations.gtf,
+        },
         "auto_preview": state.settings.auto_preview,
         "fastq_compressed": state.fastq.compressed,
     }
@@ -1010,6 +1030,10 @@ def state_to_document(state: AppState) -> dict[str, Any]:
         "metadata": {str(key): str(value) for key, value in state.metadata.items()},
         "sample_seed_mode": state.sample_seed_mode,
         "samples": [_sample_to_document(sample) for sample in state.samples],
+        "annotations": {
+            "gff3": state.annotations.gff3,
+            "gtf": state.annotations.gtf,
+        },
     }
 
 
@@ -1038,4 +1062,5 @@ def state_from_document(raw: Mapping[str, Any] | Any) -> tuple[AppState, list[Va
         mode = SAMPLE_SEED_SHARED
     state.sample_seed_mode = mode
     state.samples = _parse_samples(data.get("samples"), issues)
+    state.annotations = _parse_annotations(data.get("annotations"), issues)
     return state, issues

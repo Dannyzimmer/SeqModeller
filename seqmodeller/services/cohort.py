@@ -228,7 +228,31 @@ def build_manifest(
         "reference_seed": cohort.reference_seed,
         "reference_path": _relative(cohort.reference_path, base_dir),
         "config": {**_alignment_config(state), "seed": cohort.reference_seed},
+        "annotations": _annotation_manifest(
+            cohort, base_dir, include_checksums=include_checksums
+        ),
         "samples": samples,
+    }
+
+
+def _annotation_manifest(
+    cohort: CohortRunResult,
+    base_dir: Path,
+    *,
+    include_checksums: bool,
+) -> dict[str, Any]:
+    gff3 = _relative(cohort.gff_path, base_dir)
+    gtf = _relative(cohort.gtf_path, base_dir)
+    checksums: dict[str, str] = {}
+    if include_checksums:
+        for key, path in (("gff3", cohort.gff_path), ("gtf", cohort.gtf_path)):
+            if path is not None and path.is_file():
+                checksums[key] = _checksum(path)
+    return {
+        "seed": cohort.reference_seed,
+        "gff3": gff3,
+        "gtf": gtf,
+        "checksums": checksums,
     }
 
 

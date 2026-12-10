@@ -8,7 +8,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .fastq import ENCODINGS, FastqSpec, quality_max
-from .models import AppState, InsertSpec, RepeatSpec, SequenceBatch
+from .models import (
+    SAMPLE_SEED_INDEPENDENT,
+    AppState,
+    InsertSpec,
+    RepeatSpec,
+    SequenceBatch,
+)
 from .molecules import MOLECULES, get_molecule
 
 ERROR = "error"
@@ -459,6 +465,7 @@ def validate_state(state: AppState) -> list[ValidationIssue]:
     if state.settings.seed is not None and state.settings.seed < 0:
         issues.append(ValidationIssue("seed", "must be zero or greater"))
     issues.extend(validate_fastq_spec(state.fastq, molecule_key))
+    issues.extend(validate_annotations(state))
     if not state.batches:
         issues.append(ValidationIssue("sequences", "add at least one sequence batch"))
     for batch in state.batches.values():
@@ -712,6 +719,42 @@ def validate_cohort(state: AppState) -> list[ValidationIssue]:
     return issues
 
 
+def validate_annotations(state: AppState) -> list[ValidationIssue]:
+    """Validate reference-level GFF3/GTF annotation preferences."""
+    issues: list[ValidationIssue] = []
+    if not state.annotations.enabled:
+        return issues
+    if state.mode != "alignment":
+        issues.append(
+            ValidationIssue(
+                "annotations",
+                "GFF3/GTF annotations are only available for alignment experiments",
+            )
+        )
+        return issues
+    if not state.groups:
+        issues.append(
+            ValidationIssue(
+                "annotations",
+                "add at least one alignment group to annotate",
+            )
+        )
+    if (
+        state.sample_seed_mode == SAMPLE_SEED_INDEPENDENT
+        and any(not group.use_locus for group in state.groups)
+    ):
+        issues.append(
+            ValidationIssue(
+                "annotations",
+                "reference annotations use the base seed; independent sample "
+                "seeds with random-region groups may resolve different loci per "
+                "sample. Use fixed loci or shared sample seeds.",
+                WARNING,
+            )
+        )
+    return issues
+
+
 def validate_alignment_state(state: AppState) -> list[ValidationIssue]:
     issues: list[ValidationIssue] = []
     molecule_key = state.settings.molecule
@@ -798,6 +841,7 @@ def validate_alignment_state(state: AppState) -> list[ValidationIssue]:
                     )
                 )
     issues.extend(validate_cohort(state))
+    issues.extend(validate_annotations(state))
     return issues
 
 

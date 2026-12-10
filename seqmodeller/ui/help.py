@@ -189,6 +189,22 @@ CONVERT_HELP = {
     "seed": "Optional seed for reproducible quality scores and error simulation.",
 }
 
+ANNOTATION_HELP = {
+    "intro": (
+        "Write one reference-level annotation for the alignment group loci. "
+        "Each group produces a gene, a transcript/mRNA and an exon at its "
+        "reference locus. The annotation is shared by every cohort sample; it "
+        "does not generate queries or FASTQ and does not include sample counts."
+    ),
+    "gff3": (
+        "Write a GFF3 file with the gene models and sequence-region headers. "
+        "GFF3 is the recommended interchange format."
+    ),
+    "gtf": (
+        "Write a GTF file with gene_id, transcript_id and exon_number attributes."
+    ),
+}
+
 SAMPLE_HELP = {
     "intro": (
         "Samples share the reference genome and the alignment group structure, "
@@ -243,6 +259,8 @@ EXPORT_HELP = {
     "reference": "Copy the reference genome or proteome FASTA next to the exported files.",
     "stats": "Write a CSV with one row per generated sequence.",
     "fastq": "Export the generated single-end or paired-end FASTQ reads.",
+    "gff3": "Export the reference GFF3 gene models for the alignment loci.",
+    "gtf": "Export the reference GTF gene models for the alignment loci.",
     "samples_csv": "Write the sample sheet with IDs, metadata and per-group counts.",
     "manifest": "Write the reproducibility manifest with seeds, versions and file paths.",
     "checksums": "Include SHA-256 checksums of the exported files in the manifest.",

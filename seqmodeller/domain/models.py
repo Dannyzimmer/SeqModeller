@@ -143,6 +143,26 @@ class ReferenceSpec:
 
 
 @dataclass
+class AnnotationSpec:
+    """Reference-level GFF3/GTF annotation preferences."""
+
+    gff3: bool = False
+    gtf: bool = False
+
+    @property
+    def enabled(self) -> bool:
+        return self.gff3 or self.gtf
+
+    @property
+    def summary(self) -> str:
+        formats = [name for name, value in (("GFF3", self.gff3), ("GTF", self.gtf)) if value]
+        return "+".join(formats) if formats else "off"
+
+    def copy(self) -> AnnotationSpec:
+        return AnnotationSpec(gff3=self.gff3, gtf=self.gtf)
+
+
+@dataclass
 class SampleSpec:
     """One synthetic sample (cohort member) with per-group counts."""
 
@@ -206,6 +226,7 @@ class AppState:
     groups: list[AlignmentGroup] = field(default_factory=list)
     fastq: FastqSpec = field(default_factory=FastqSpec)
     samples: list[SampleSpec] = field(default_factory=list)
+    annotations: AnnotationSpec = field(default_factory=AnnotationSpec)
     metadata: dict[str, str] = field(default_factory=dict)
     sample_seed_mode: str = SAMPLE_SEED_SHARED
     output: OutputPaths = field(default_factory=OutputPaths)
@@ -368,6 +389,7 @@ class AppState:
         self.groups = other.groups
         self.fastq = other.fastq
         self.samples = other.samples
+        self.annotations = other.annotations
         self.metadata = other.metadata
         self.sample_seed_mode = other.sample_seed_mode
         self.output = other.output

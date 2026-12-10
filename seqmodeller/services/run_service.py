@@ -217,13 +217,26 @@ class RunService:
             cancel_event=cancel_event,
             progress_callback=progress_callback,
         )
+        reference_path = outcome.genome_path or genome_input or genome_output
+        annotation = None
+        if reference_path is not None:
+            annotation = self._annotate_reference(
+                state,
+                reference_path,
+                seed,
+                run_dir,
+                cancel_event,
+                progress_callback,
+            )
         return self._alignment_result(
             state,
             outcome,
             run_dir,
             sampled,
             config_path=config_path,
-            genome_path=genome_input or genome_output,
+            genome_path=reference_path,
+            gff_path=annotation.gff_path if annotation is not None else None,
+            gtf_path=annotation.gtf_path if annotation is not None else None,
         )
 
     def run_cohort(
@@ -260,6 +273,14 @@ class RunService:
         run_dir = self.workspace.new_run()
         reference_path = self._prepare_reference(
             state, seed, cancel_event, progress_callback
+        )
+        annotation = self._annotate_reference(
+            state,
+            reference_path,
+            seed,
+            run_dir,
+            cancel_event,
+            progress_callback,
         )
         results: list[RunResult] = []
         total = len(selected)
@@ -318,6 +339,8 @@ class RunService:
             config_path=cohort_config_path,
             sampled=sampled,
             sample_seed_mode=state.sample_seed_mode,
+            gff_path=annotation.gff_path if annotation is not None else None,
+            gtf_path=annotation.gtf_path if annotation is not None else None,
         )
         manifest_path = run_dir / "manifest.json"
         atomic_write_json(
@@ -378,6 +401,34 @@ class RunService:
         )
         return cache_path
 
+    def _annotate_reference(
+        self,
+        state: AppState,
+        reference_path: Path,
+        seed: int,
+        run_dir: Path,
+        cancel_event: threading.Event | None,
+        progress_callback: ProgressCallback | None,
+    ):
+        if not state.annotations.enabled:
+            return None
+        if progress_callback is not None:
+            progress_callback(0, 0, "generating_annotations")
+        gff_path = run_dir / "reference.gff3" if state.annotations.gff3 else None
+        gtf_path = run_dir / "reference.gtf" if state.annotations.gtf else None
+        if gff_path is None and gtf_path is None:
+            return None
+        config = state_to_alignment_config(state)
+        config["seed"] = seed
+        return self.cli.annotate(
+            config,
+            genome_path=reference_path,
+            gff_path=gff_path,
+            gtf_path=gtf_path,
+            seed=seed,
+            cancel_event=cancel_event,
+        )
+
     def _alignment_result(
         self,
         state: AppState,
@@ -388,6 +439,8 @@ class RunService:
         sample: SampleSpec | None = None,
         config_path: Path | None = None,
         genome_path: Path | None = None,
+        gff_path: Path | None = None,
+        gtf_path: Path | None = None,
     ) -> RunResult:
         sequences, summary = index_fasta(
             outcome.queries_path, state.settings.molecule
@@ -418,6 +471,8 @@ class RunService:
             genome_path=outcome.genome_path or genome_path,
             aligned_dir=outcome.aligned_dir,
             config_path=config_path,
+            gff_path=gff_path,
+            gtf_path=gtf_path,
             aligned_files=aligned_files,
             alignment_report=parse_alignment_report(outcome.report_path),
             sequences=sequences,

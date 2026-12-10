@@ -233,6 +233,7 @@ class GenerationProgressOverlay(QFrame):
             "preparing_reference": "Preparing reference…",
             "generating_queries": "Generating queries…",
             "generating_sequences": "Generating sequences…",
+            "generating_annotations": "Generating reference annotations…",
         }
         if phase:
             if " · " in phase:

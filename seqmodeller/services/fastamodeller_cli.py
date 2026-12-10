@@ -41,6 +41,14 @@ class AlignmentRunOutcome:
     stderr: str = ""
 
 
+@dataclass(frozen=True)
+class AnnotationRunOutcome:
+    seed: int | None
+    gff_path: Path | None
+    gtf_path: Path | None
+    stderr: str = ""
+
+
 class FastamodellerCli:
     """Run fastamodeller as a child process.
 
@@ -64,17 +72,17 @@ class FastamodellerCli:
         if version == "unknown":
             raise GeneratorUnavailable(
                 "The fastamodeller command line tool could not be executed.\n"
-                "Install it with: pip install 'fastamodeller>=1.5.0'"
+                "Install it with: pip install 'fastamodeller>=1.7.0'"
             )
         try:
             parts = tuple(int(part) for part in version.split(".")[:2])
         except ValueError:
             parts = (0, 0)
-        if parts < (1, 5):
+        if parts < (1, 7):
             if is_frozen():
                 hint = (
                     "This SeqModeller build bundles fastamodeller. Reinstall "
-                    "SeqModeller with a build that includes fastamodeller 1.5.0 "
+                    "SeqModeller with a build that includes fastamodeller 1.7.0 "
                     "or newer."
                 )
             else:
@@ -82,10 +90,10 @@ class FastamodellerCli:
                     "The app is running with this interpreter:\n"
                     f"  {sys.executable}\n"
                     "Install a compatible version into that environment with:\n"
-                    f"  {sys.executable} -m pip install --upgrade 'fastamodeller>=1.5.0'"
+                    f"  {sys.executable} -m pip install --upgrade 'fastamodeller>=1.7.0'"
                 )
             raise GeneratorUnavailable(
-                f"SeqModeller requires fastamodeller 1.5.0 or newer (found {version}).\n"
+                f"SeqModeller requires fastamodeller 1.7.0 or newer (found {version}).\n"
                 f"{hint}\n"
                 "If you use pipx, conda or a launcher with a different PATH, "
                 "point FASTAMODELLER_BIN to a compatible fastamodeller executable."
@@ -304,6 +312,46 @@ class FastamodellerCli:
             stderr=outcome.stderr,
         )
 
+    def annotate(
+        self,
+        config: dict,
+        *,
+        genome_path: Path,
+        gff_path: Path | None = None,
+        gtf_path: Path | None = None,
+        seed: int | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> AnnotationRunOutcome:
+        """Write reference-only GFF3/GTF annotations for an alignment config."""
+        if gff_path is None and gtf_path is None:
+            raise ValueError("At least one annotation output path is required")
+        configured_seed = config.get("seed")
+        if seed is None and isinstance(configured_seed, int) and not isinstance(
+            configured_seed, bool
+        ):
+            seed = configured_seed
+        command = [
+            *self._resolve_command(),
+            "annotate",
+            "-",
+            "--genome-input",
+            str(genome_path),
+        ]
+        if gff_path is not None:
+            command.extend(["--gff-out", str(gff_path)])
+        if gtf_path is not None:
+            command.extend(["--gtf-out", str(gtf_path)])
+        if seed is not None:
+            command.extend(["-s", str(seed)])
+        outcome = self._run_generation(command, config, cancel_event, None)
+        resolved_seed = self._extract_seed(outcome.stderr, seed)
+        return AnnotationRunOutcome(
+            seed=resolved_seed,
+            gff_path=gff_path,
+            gtf_path=gtf_path,
+            stderr=outcome.stderr,
+        )
+
     def convert_fastq(
         self,
         input_path: Path,
@@ -460,7 +508,7 @@ class FastamodellerCli:
         if not candidates:
             raise GeneratorUnavailable(
                 "The fastamodeller command line tool was not found.\n"
-                "Install it with: pip install 'fastamodeller>=1.5.0'"
+                "Install it with: pip install 'fastamodeller>=1.7.0'"
             )
         self._command = self._select_candidate(candidates)
         return self._command

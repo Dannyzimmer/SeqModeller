@@ -9,7 +9,7 @@ dependencies:
 
   - pip:
     - PyQt6>=6.6
-    - fastamodeller>=1.5.0
+    - fastamodeller>=1.7.0
     - pytest>=8
     - pytest-qt>=4.4
     - ruff>=0.6

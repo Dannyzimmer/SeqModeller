@@ -94,6 +94,8 @@ class ExportDialog(QDialog):
         self.stats = QCheckBox("Statistics CSV")
         self.reference = QCheckBox("Reference genome/proteome FASTA")
         self.fastq = QCheckBox("FASTQ reads (R1/R2)")
+        self.gff3 = QCheckBox("GFF3 annotation")
+        self.gtf = QCheckBox("GTF annotation")
         self.sequences.setChecked(True)
         self.report.setChecked(True)
         self.config.setChecked(True)
@@ -101,11 +103,17 @@ class ExportDialog(QDialog):
         self.stats.setChecked(False)
         self.reference.setChecked(True)
         self.fastq.setChecked(True)
+        self.gff3.setChecked(True)
+        self.gtf.setChecked(True)
         layout.addWidget(with_info(self.sequences, "Sequence FASTA", EXPORT_HELP["sequences"]))
         if state.mode == MODE_ALIGNMENT:
             layout.addWidget(with_info(self.report, "Alignment report", EXPORT_HELP["report"]))
             layout.addWidget(with_info(self.reference, "Reference FASTA", EXPORT_HELP["reference"]))
             layout.addWidget(with_info(self.aligned, "Aligned FASTA", EXPORT_HELP["aligned"]))
+            if result.gff_path is not None:
+                layout.addWidget(with_info(self.gff3, "GFF3 annotation", EXPORT_HELP["gff3"]))
+            if result.gtf_path is not None:
+                layout.addWidget(with_info(self.gtf, "GTF annotation", EXPORT_HELP["gtf"]))
         else:
             layout.addWidget(with_info(self.report, "Generation report", EXPORT_HELP["report"]))
         layout.addWidget(with_info(self.config, "Configuration JSON", EXPORT_HELP["config"]))
@@ -140,6 +148,8 @@ class ExportDialog(QDialog):
             write_reference=self.reference.isChecked(),
             write_stats=self.stats.isChecked(),
             write_fastq=self.fastq.isChecked(),
+            write_gff3=self.gff3.isChecked(),
+            write_gtf=self.gtf.isChecked(),
         )
 
 
@@ -358,6 +368,8 @@ class CohortExportDialog(QDialog):
         self.aligned = QCheckBox("Aligned FASTA per group")
         self.reference = QCheckBox("Reference FASTA")
         self.fastq = QCheckBox("FASTQ reads (R1/R2)")
+        self.gff3 = QCheckBox("Reference GFF3")
+        self.gtf = QCheckBox("Reference GTF")
         self.stats = QCheckBox("Statistics CSV")
         self.samples_csv = QCheckBox("Sample sheet CSV")
         self.manifest = QCheckBox("Manifest JSON")
@@ -369,6 +381,8 @@ class CohortExportDialog(QDialog):
             self.aligned,
             self.reference,
             self.fastq,
+            self.gff3,
+            self.gtf,
             self.samples_csv,
             self.manifest,
         ):
@@ -380,6 +394,10 @@ class CohortExportDialog(QDialog):
         layout.addWidget(with_info(self.reference, "Reference FASTA", EXPORT_HELP["reference"]))
         layout.addWidget(with_info(self.aligned, "Aligned FASTA", EXPORT_HELP["aligned"]))
         layout.addWidget(with_info(self.fastq, "FASTQ reads", EXPORT_HELP["fastq"]))
+        if cohort.gff_path is not None:
+            layout.addWidget(with_info(self.gff3, "Reference GFF3", EXPORT_HELP["gff3"]))
+        if cohort.gtf_path is not None:
+            layout.addWidget(with_info(self.gtf, "Reference GTF", EXPORT_HELP["gtf"]))
         layout.addWidget(with_info(self.config, "Configuration JSON", EXPORT_HELP["config"]))
         layout.addWidget(with_info(self.stats, "Statistics CSV", EXPORT_HELP["stats"]))
         layout.addWidget(with_info(self.samples_csv, "Sample sheet", EXPORT_HELP["samples_csv"]))
@@ -415,6 +433,8 @@ class CohortExportDialog(QDialog):
             write_reference=self.reference.isChecked(),
             write_stats=self.stats.isChecked(),
             write_fastq=self.fastq.isChecked(),
+            write_gff3=self.gff3.isChecked(),
+            write_gtf=self.gtf.isChecked(),
             write_samples_csv=self.samples_csv.isChecked(),
             write_manifest=self.manifest.isChecked(),
             write_checksums=self.checksums.isChecked(),

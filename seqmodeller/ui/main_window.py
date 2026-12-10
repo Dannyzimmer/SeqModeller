@@ -68,6 +68,7 @@ from .dialogs import (
     ExportDialog,
 )
 from .editors import (
+    AnnotationsEditor,
     BatchEditor,
     FastqEditor,
     GroupEditor,
@@ -553,6 +554,7 @@ class MainWindow(QMainWindow):
         self.group_editor = GroupEditor()
         self.fastq_editor = FastqEditor()
         self.samples_editor = SamplesEditor()
+        self.annotations_editor = AnnotationsEditor()
         self.empty_editor = QLabel(
             "Select an item in the sidebar, or use Add to create one."
         )
@@ -564,6 +566,7 @@ class MainWindow(QMainWindow):
         self.editor_stack.addWidget(self.group_editor)
         self.editor_stack.addWidget(self.fastq_editor)
         self.editor_stack.addWidget(self.samples_editor)
+        self.editor_stack.addWidget(self.annotations_editor)
         layout.addWidget(self.editor_stack, 1)
         self.molecule_combo.currentIndexChanged.connect(self._global_changed)
         self.id_padding.valueChanged.connect(self._global_changed)
@@ -581,6 +584,7 @@ class MainWindow(QMainWindow):
         self.samples_editor.structure_changed.connect(
             self._on_samples_structure_changed
         )
+        self.annotations_editor.changed.connect(self._on_annotations_changed)
         self.results.sample_selected.connect(self._select_sample)
 
     # ------------------------------------------------------------------
@@ -693,6 +697,13 @@ class MainWindow(QMainWindow):
                 ("group", group.group_id, f"{group.group_id} · {group.count} seq")
                 for group in self.state.groups
             )
+            entries.append(
+                (
+                    "annotations",
+                    "",
+                    f"Annotations · {self.state.annotations.summary}",
+                )
+            )
         else:
             entries.extend(
                 ("batch", base_id, f"{base_id} · {batch.generate} seq")
@@ -710,7 +721,7 @@ class MainWindow(QMainWindow):
             self.sidebar.setCurrentRow(target_row)
             self._current_sidebar = (entries[target_row][0], entries[target_row][1])
             self.remove_button.setEnabled(
-                entries[target_row][0] not in ("reference", "samples", "fastq")
+                entries[target_row][0] not in ("reference", "samples", "annotations", "fastq")
             )
             self._load_selected_editor()
         else:
@@ -727,7 +738,7 @@ class MainWindow(QMainWindow):
             return
         kind, key = current.data(Qt.ItemDataRole.UserRole)
         self._current_sidebar = (kind, key)
-        self.remove_button.setEnabled(kind not in ("reference", "samples", "fastq"))
+        self.remove_button.setEnabled(kind not in ("reference", "samples", "annotations", "fastq"))
         self._load_selected_editor()
 
     def _load_selected_editor(self) -> None:
@@ -757,6 +768,9 @@ class MainWindow(QMainWindow):
         elif kind == "samples":
             self.samples_editor.set_state(self.state)
             self.editor_stack.setCurrentWidget(self.samples_editor)
+        elif kind == "annotations":
+            self.annotations_editor.set_state(self.state)
+            self.editor_stack.setCurrentWidget(self.annotations_editor)
         elif kind == "fastq":
             self.fastq_editor.set_spec(self.state.fastq, molecule)
             self.editor_stack.setCurrentWidget(self.fastq_editor)
@@ -904,6 +918,10 @@ class MainWindow(QMainWindow):
         self._update_cohort_ui()
         self._mark_changed()
 
+    def _on_annotations_changed(self) -> None:
+        self._update_sidebar_labels()
+        self._mark_changed()
+
     def _sync_samples_groups(self) -> None:
         group_ids = [group.group_id for group in self.state.groups]
         for sample in self.state.samples:
@@ -932,6 +950,8 @@ class MainWindow(QMainWindow):
                     item.setText(f"{key} · {group.count} seq")
             elif kind == "samples":
                 item.setText(f"Samples · {len(self.state.samples)}")
+            elif kind == "annotations":
+                item.setText(f"Annotations · {self.state.annotations.summary}")
             elif kind == "fastq":
                 item.setText(f"FASTQ · {self.state.fastq.summary}")
 
@@ -1260,6 +1280,7 @@ class MainWindow(QMainWindow):
         self.insight.set_result(result)
         self.insight.set_stale(self._stale)
         self.results.set_result(result)
+        self._refresh_annotations_view()
         self.stale_banner.setText("")
         self.progress_overlay.finish()
         self.statusBar().showMessage(
@@ -1291,6 +1312,7 @@ class MainWindow(QMainWindow):
         self.results.set_cohort(result)
         self.results.select_sample(sample)
         self.results.cohort.select_sample(sample.sample_id)
+        self._refresh_annotations_view()
         self.stale_banner.setText("")
         self.progress_overlay.finish()
         self.statusBar().showMessage(
@@ -1314,6 +1336,22 @@ class MainWindow(QMainWindow):
         self.results.setCurrentWidget(self.results.overview)
         self.statusBar().showMessage(
             f"Sample {sample_id} · seed {result.seed}"
+        )
+
+    def _refresh_annotations_view(self) -> None:
+        if self.cohort_result is not None:
+            gff_path = self.cohort_result.gff_path
+            gtf_path = self.cohort_result.gtf_path
+            seed = self.cohort_result.reference_seed
+        elif self.result is not None:
+            gff_path = self.result.gff_path
+            gtf_path = self.result.gtf_path
+            seed = self.result.seed
+        else:
+            gff_path = gtf_path = None
+            seed = 0
+        self.results.set_annotations(
+            gff_path, gtf_path, seed, self.state.groups
         )
 
     def _on_run_failed(self, message: str) -> None:
