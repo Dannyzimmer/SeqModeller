@@ -229,6 +229,8 @@ class MainWindow(QMainWindow):
         self._run_revision = 0
         self._current_run_sampled = False
         self._current_run_cohort = False
+        self._pending_full_run = False
+        self._pending_status_message: str | None = None
         self._contigs: list[str] = []
         self._catalog_path = ""
         self._recent_actions: list[QAction] = []
@@ -985,10 +987,12 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(title)
 
     def _update_actions(self) -> None:
-        self.action_generate.setEnabled(not self._running)
+        preview_active = self._running and self._current_run_sampled
+        generate_enabled = not self._running or preview_active
+        self.action_generate.setEnabled(generate_enabled)
         self.action_validate.setEnabled(not self._running)
         self.action_cancel.setEnabled(self._running)
-        self.generate_button.setEnabled(not self._running)
+        self.generate_button.setEnabled(generate_enabled)
         self.validate_button.setEnabled(not self._running)
         self.action_convert_fastq.setEnabled(
             not self._running and not self._convert_running
@@ -1076,7 +1080,10 @@ class MainWindow(QMainWindow):
             self._warn("The reference cannot be removed from the experiment")
 
     def _name_changed(self) -> None:
-        self.state.name = self.name_edit.text().strip() or "Untitled experiment"
+        name = self.name_edit.text().strip() or "Untitled experiment"
+        if name == self.state.name:
+            return
+        self.state.name = name
         self._mark_changed()
 
     def _toggle_sidebar(self) -> None:
@@ -1088,17 +1095,23 @@ class MainWindow(QMainWindow):
     def _seed_mode_changed(self, random_mode: bool) -> None:
         self.seed_edit.setEnabled(not random_mode)
         if random_mode:
-            self.state.settings.seed = None
+            new_seed = None
         else:
             text = self.seed_edit.text().strip()
-            self.state.settings.seed = int(text) if text.isdigit() else 0
+            new_seed = int(text) if text.isdigit() else 0
+        if new_seed == self.state.settings.seed:
+            return
+        self.state.settings.seed = new_seed
         self._mark_changed()
 
     def _seed_value_changed(self) -> None:
         if self.random_seed.isChecked():
             return
         text = self.seed_edit.text().strip()
-        self.state.settings.seed = int(text) if text.isdigit() else 0
+        new_seed = int(text) if text.isdigit() else 0
+        if new_seed == self.state.settings.seed:
+            return
+        self.state.settings.seed = new_seed
         self._mark_changed()
 
     def _pin_seed(self) -> None:
@@ -1166,6 +1179,12 @@ class MainWindow(QMainWindow):
 
     def _generate(self) -> None:
         if self._running:
+            if self._current_run_sampled:
+                self._pending_full_run = True
+                if self._cancel_event is not None:
+                    self._cancel_event.set()
+                self.state_label.setText("Preparing full generation…")
+                self.progress_overlay.set_phase("Preparing full generation…")
             return
         issues = self._domain_issues()
         if issues:
@@ -1282,12 +1301,9 @@ class MainWindow(QMainWindow):
         self.results.set_result(result)
         self._refresh_annotations_view()
         self.stale_banner.setText("")
-        self.progress_overlay.finish()
-        self.statusBar().showMessage(
+        self._pending_status_message = (
             f"{'Preview' if result.sampled else 'Generation'} complete · seed {result.seed}"
         )
-        if not result.sampled and not self._stale:
-            self.action_export.setEnabled(True)
 
     def _on_cohort_finished(self, result: CohortRunResult) -> None:
         self.cohort_result = result
@@ -1314,13 +1330,10 @@ class MainWindow(QMainWindow):
         self.results.cohort.select_sample(sample.sample_id)
         self._refresh_annotations_view()
         self.stale_banner.setText("")
-        self.progress_overlay.finish()
-        self.statusBar().showMessage(
+        self._pending_status_message = (
             f"{'Preview' if result.sampled else 'Cohort'} complete · "
             f"{len(result.samples)} sample(s) · reference seed {result.reference_seed}"
         )
-        if not result.sampled and not self._stale:
-            self.action_export.setEnabled(True)
 
     def _select_sample(self, sample_id: str) -> None:
         if self.cohort_result is None:
@@ -1355,6 +1368,7 @@ class MainWindow(QMainWindow):
         )
 
     def _on_run_failed(self, message: str) -> None:
+        self._pending_full_run = False
         self.state_label.setText("Generation failed")
         self.progress_overlay.finish()
         self._show_error(message)
@@ -1372,9 +1386,16 @@ class MainWindow(QMainWindow):
         self._current_run_cohort = False
         self._update_actions()
         self.progress_overlay.finish()
+        if self._pending_status_message:
+            self.statusBar().showMessage(self._pending_status_message)
+            self._pending_status_message = None
         if self._pending_close:
             self._pending_close = False
             QTimer.singleShot(0, self.close)
+            return
+        if self._pending_full_run:
+            self._pending_full_run = False
+            QTimer.singleShot(0, self._generate)
             return
         if self.state.settings.auto_preview and self._stale:
             self._preview_timer.start(350)
@@ -1399,6 +1420,14 @@ class MainWindow(QMainWindow):
         self.state_label.setText("Validated")
 
     def _export(self) -> None:
+        if self._running:
+            self.statusBar().showMessage(
+                "Generation is still finishing; try Export again in a moment."
+            )
+            return
+        if self._stale:
+            self._warn("Results are out of date. Generate again before exporting.")
+            return
         if self.cohort_result is not None:
             if self.cohort_result.sampled:
                 self._warn("Run a full cohort generation before exporting")

@@ -574,7 +574,10 @@ class ReferenceEditor(QWidget):
     def _path_changed(self) -> None:
         if self._loading:
             return
-        self._reference.path = self.path.text().strip()
+        path = self.path.text().strip()
+        if path == self._reference.path:
+            return
+        self._reference.path = path
         self.changed.emit()
 
     def _browse(self) -> None:
@@ -1531,20 +1534,34 @@ class SamplesEditor(QWidget):
             return
         sample = self._state.samples[row]
         column = item.column()
+        changed = False
         if column == 0:
-            sample.sample_id = item.text().strip()
+            sample_id = item.text().strip()
+            if sample_id != sample.sample_id:
+                sample.sample_id = sample_id
+                changed = True
         elif column in (1, 2, 3, 4):
             key = ("sample", "condition", "timepoint", "replica")[column - 1]
-            sample.metadata[key] = item.text().strip()
+            value = item.text().strip()
+            if sample.metadata.get(key, "") != value:
+                sample.metadata[key] = value
+                changed = True
         elif column == 5:
             text = item.text().strip()
             if text:
                 try:
-                    sample.seed = int(text)
+                    seed = int(text)
                 except ValueError:
-                    self._revert_item(item, sample.seed if sample.seed is not None else "")
-            else:
+                    self._revert_item(
+                        item, sample.seed if sample.seed is not None else ""
+                    )
+                    return
+                if sample.seed != seed:
+                    sample.seed = seed
+                    changed = True
+            elif sample.seed is not None:
                 sample.seed = None
+                changed = True
         else:
             groups = self._state.groups
             index = column - len(self.FIXED_COLUMNS)
@@ -1560,8 +1577,11 @@ class SamplesEditor(QWidget):
             if count < 0:
                 self._revert_item(item, sample.count_for(group.group_id))
                 return
-            sample.group_counts[group.group_id] = count
-        self.changed.emit()
+            if sample.group_counts.get(group.group_id) != count:
+                sample.group_counts[group.group_id] = count
+                changed = True
+        if changed:
+            self.changed.emit()
 
     def _revert_item(self, item: QTableWidgetItem, value: object) -> None:
         self._loading = True
@@ -1605,7 +1625,10 @@ class SamplesEditor(QWidget):
         key = key_item.text().strip()
         if not key or key in SAMPLE_METADATA_KEYS:
             return
-        sample.metadata[key] = value_item.text() if value_item is not None else ""
+        value = value_item.text() if value_item is not None else ""
+        if sample.metadata.get(key, "") == value:
+            return
+        sample.metadata[key] = value
         self.changed.emit()
 
     def _add_metadata(self) -> None:

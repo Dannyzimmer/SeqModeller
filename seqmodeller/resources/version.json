@@ -1,7 +1,7 @@
 {
-  "version": "2.7.0",
-  "build": "2026.12.10",
+  "version": "2.7.1",
+  "build": "2026.12.11",
   "major": 2,
   "minor": 7,
-  "patch": 0
+  "patch": 1
 }

@@ -541,3 +541,120 @@ def test_cohort_annotations_tab_uses_reference_file(qapp, tmp_path, monkeypatch)
     assert window.results.annotations.table.rowCount() == 1
     window.state.dirty = False
     window.close()
+
+
+def test_cohort_completion_waits_for_thread_cleanup(qapp, tmp_path, monkeypatch):
+    _patch_questions(monkeypatch)
+    from seqmodeller.domain.results import CohortRunResult, RunResult, SummaryStats
+
+    window = MainWindow(FakeService(), SessionStore(tmp_path / "session.json"), draft_path=tmp_path / "draft.json")
+    window.auto_preview.setChecked(False)
+    window.state = window._new_alignment_state()
+    sample = RunResult(
+        seed=7,
+        mode="alignment",
+        molecule="dna",
+        sampled=False,
+        workspace=tmp_path,
+        sample_id="s1",
+        summary=SummaryStats(total_sequences=1),
+    )
+    cohort = CohortRunResult(
+        reference_seed=7,
+        reference_path=None,
+        workspace=tmp_path,
+        samples=[sample],
+    )
+    window._running = True
+    window._current_run_sampled = False
+    window.progress_overlay.start("test")
+    window._on_cohort_finished(cohort)
+    assert window.cohort_result is cohort
+    assert not window.export_button.isEnabled()
+    assert not window.progress_overlay.isHidden()
+
+    window._on_thread_finished()
+    assert window.export_button.isEnabled()
+    assert window.progress_overlay.isHidden()
+    assert window.statusBar().currentMessage().startswith("Cohort complete")
+    window.state.dirty = False
+    window.close()
+
+
+def test_generate_button_is_available_during_preview(qapp, tmp_path, monkeypatch):
+    _patch_questions(monkeypatch)
+    window = MainWindow(FakeService(), SessionStore(tmp_path / "session.json"), draft_path=tmp_path / "draft.json")
+    window.auto_preview.setChecked(False)
+    window._running = True
+    window._current_run_sampled = True
+    window._update_actions()
+    assert window.generate_button.isEnabled()
+    window._current_run_sampled = False
+    window._update_actions()
+    assert not window.generate_button.isEnabled()
+    window.state.dirty = False
+    window.close()
+
+
+def test_generate_during_preview_queues_full_run(qapp, tmp_path, monkeypatch):
+    _patch_questions(monkeypatch)
+    import threading
+
+    from PyQt6.QtTest import QTest
+
+    window = MainWindow(FakeService(), SessionStore(tmp_path / "session.json"), draft_path=tmp_path / "draft.json")
+    window.auto_preview.setChecked(False)
+    window._running = True
+    window._current_run_sampled = True
+    window._cancel_event = threading.Event()
+    window._generate()
+    assert window._pending_full_run is True
+    assert window._cancel_event.is_set()
+
+    scheduled = []
+    monkeypatch.setattr(window, "_generate", lambda: scheduled.append(True))
+    window._on_thread_finished()
+    QTest.qWait(50)
+    assert scheduled == [True]
+    window.state.dirty = False
+    window.close()
+
+
+def test_export_is_ignored_while_running(qapp, tmp_path, monkeypatch):
+    _patch_questions(monkeypatch)
+    window = MainWindow(FakeService(), SessionStore(tmp_path / "session.json"), draft_path=tmp_path / "draft.json")
+    window.auto_preview.setChecked(False)
+    window._running = True
+    window.cohort_result = object()
+    called = []
+    monkeypatch.setattr(
+        "seqmodeller.ui.main_window.CohortExportDialog",
+        lambda *args, **kwargs: called.append(True),
+    )
+    window._export()
+    assert not called
+    assert "still finishing" in window.statusBar().currentMessage()
+    window._running = False
+    window.cohort_result = None
+    window.state.dirty = False
+    window.close()
+
+
+def test_noop_name_and_seed_do_not_invalidate_results(qapp, tmp_path, monkeypatch):
+    _patch_questions(monkeypatch)
+    window = MainWindow(FakeService(), SessionStore(tmp_path / "session.json"), draft_path=tmp_path / "draft.json")
+    window.auto_preview.setChecked(False)
+    window.state.name = "Same name"
+    window.name_edit.setText("Same name")
+    revision = window._revision
+    window._name_changed()
+    assert window._revision == revision
+
+    window.random_seed.setChecked(False)
+    window.state.settings.seed = 5
+    window.seed_edit.setText("5")
+    revision = window._revision
+    window._seed_value_changed()
+    assert window._revision == revision
+    window.state.dirty = False
+    window.close()
